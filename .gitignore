@@ -1,0 +1,12 @@
+# Dependencias y entorno
+node_modules/
+.env
+.env.*
+
+# Archivos de entrada/salida de ingeniería inversa (pesados o confidenciales)
+input/
+output/
+
+# Configuración local del IDE y logs
+.vscode/
+*.log
