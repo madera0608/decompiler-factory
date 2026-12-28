@@ -1,0 +1,126 @@
+# decompiler-factory v2.0.0
+
+Pipeline local de ingeniería inversa AST + RAG + Ollama `0.40.26` multi-modelo para la aplicación **epay** (Next.js `^15.5.12` + React `^19.1.0` compilado en modo standalone, **sin source maps `.map`**).
+
+## Arquitectura v2.0.0
+
+```text
+input/ (.next/standalone, .next/server/app/, .next/static/chunks/)
+  └─▶ src/workers/ingest.ts (webcrack + prettier + Babel AST + metadatos deterministas)
+        ├─ SKIPPED_RUNTIME ──▶ code_modules_v2 (no consume GPU/CPU Ollama)
+        └─ AST_EXTRACTED   ──▶ code_modules_v2 ──▶ q.embed (task.embed)
+                                                     │
+                                         [gpu-slot]  ▼
+                                         runWorker --mode=embed (qwen3-embedding:0.6b, /api/embed, 1024 dims)
+                                                     │
+                                                     ▼
+                                         q.triage (task.triage)
+                                         [gpu-slot]  ▼
+                                         runWorker --mode=triage (qwen3:0.6b, think:false raíz)
+                                            ├──▶ q.extract.fast        ──┐
+                                            ├──▶ q.docs.architect      ──┼─▶ [cpu-slot] runWorker --mode=day (serial)
+                                            └──▶ q.reconstruct.nightly ──┴─▶ [cpu-slot] runWorker --mode=nightly
+
+En espera (v2.0 lista, sin capturas aún):
+q.vision.ocr (task.vision.ocr) ──▶ [cpu-slot] runWorker --mode=vision (qwen3.5:2b-q4_K_M, think:false raíz)
+
+Cierre determinista:
+code_modules_v2 (__part1, __part2...) ──▶ src/workers/assemble.ts ──▶ output/<proyecto>/assembled/
+```
+
+Capas unificadas (`layer`): `'backend_nextjs' | 'frontend_react' | 'shared'`.
+
+## Hardware y Runtime Auditados (Ubuntu 24.04 LTS)
+
+| Recurso | Especificación |
+| --- | --- |
+| CPU | Intel Core i7-6500U (2 núcleos / 4 hilos) |
+| RAM | 12 GB |
+| Almacenamiento | SSD 466 GB (~421 GB libres) |
+| GPU | NVIDIA GeForce 940M (2 GB VRAM DDR3, Maxwell GM108, CC 5.0, sin Tensor Cores) |
+| Driver / CUDA | `555.42.06` / CUDA 12.5 |
+| Motor LLM | Ollama nativo `0.40.26` (`prompt_eval_cached_count`, `/api/embed`, `"think": false`) |
+| Base de datos | Docker PostgreSQL 17 + `pgvector 0.8.7` (`vector(1024)` + HNSW) |
+| Mensajería | Docker RabbitMQ 3-management (`prefetch: 1`, DLX + 7 colas) |
+| Gestión / Monitoreo | Portainer, `nvidia-smi`, `nvtop`, Cockpit (`:9090`), Glances (`:61208`) |
+
+## Escuadrón Oficial de Modelos
+
+*(Tiempos medidos en fragmentos ~1,050–1,140 tokens con `num_thread: 4`, `num_ctx: 2048`, `temperature: 0`).*
+
+| Modelo | Rol / Cola | Dispositivo | Candado | Endpoint | Métrica medida | Reglas clave |
+| --- | --- | --- | --- | --- | --- | --- |
+| `qwen3-embedding:0.6b` | Embeddings (`q.embed`) | GPU 940M | `gpu-slot` | `/api/embed` | `0.140 s` caliente / `2.887 s` frío | 1024 dims, `954/2048 MiB` VRAM, `keep_alive: "1m"` / `0` al liberar |
+| `qwen3:0.6b` | Triage (`q.triage`) | GPU 940M | `gpu-slot` | `/api/generate` | `18.90 s` | ~523 MB, `"think": false` en **raíz**, `"format": "json"` |
+| `qwen2.5-coder:1.5b` | Extracción rápida (`q.extract.fast`) | CPU/RAM | `cpu-slot` | `/api/generate` | `45.24 s` | `num_gpu: 0`, `num_thread: 4`, `"format": "json"`, `temperature: 0` |
+| `qwen3.5:2b-q4_K_M` | Visión/OCR ES (`q.vision.ocr`, en espera) | CPU/RAM | `cpu-slot` | `/api/generate` | `26.79 s` OCR (`47.22 s` texto) | `num_gpu: 0`, `"think": false` en **raíz**, `num_predict: 250` |
+| `granite4:tiny-h` | Arquitecto/Docs (`q.docs.architect`) | CPU/RAM | `cpu-slot` | `/api/generate` | `78.75 s` | `num_gpu: 0`, schema **solo** en `format` (jamás en `prompt`), `num_predict: 800` |
+| `qwen2.5-coder:7b` | Reconstrucción nocturna (`q.reconstruct.nightly`) | CPU/RAM | `cpu-slot` | `/api/generate` | `179.75 s` | `num_gpu: 0`, `num_predict` dinámico, 1 reintento `3072/1200` si indivisible |
+
+Modelos retirados: `nomic-embed-text`, `qwen2:7b`, `qwen2:1.5b`, `qwen2:0.5b`, `qwen2.5-coder:3b`, `llama3.2:1b`, `moondream:latest`, `ornith-1.5:9b`, `granite4.2:3b`, `qwen3.5:4b`.
+
+## Topología RabbitMQ (`decompiler.exchange` / `decompiler.dlx`)
+
+| Cola | Routing Key | Worker / Modo | Candado | DLX |
+| --- | --- | --- | --- | --- |
+| `q.embed` | `task.embed` | `--mode=embed` | `gpu-slot` | `decompiler.dlx` → `task.dead` |
+| `q.triage` | `task.triage` | `--mode=triage` | `gpu-slot` | `decompiler.dlx` → `task.dead` |
+| `q.extract.fast` | `task.extract.fast` | `--mode=day` (serial) | `cpu-slot` | `decompiler.dlx` → `task.dead` |
+| `q.docs.architect` | `task.docs.architect` | `--mode=day` (serial) | `cpu-slot` | `decompiler.dlx` → `task.dead` |
+| `q.vision.ocr` | `task.vision.ocr` | `--mode=vision` (en espera) | `cpu-slot` | `decompiler.dlx` → `task.dead` |
+| `q.reconstruct.nightly` | `task.reconstruct.nightly` | `--mode=nightly` | `cpu-slot` | `decompiler.dlx` → `task.dead` |
+| `q.dlq` | `task.dead` | Inspección manual | — | — |
+
+Todas las colas son durables, consumen con `prefetch(1)` y aplican hasta `QUEUE_MAX_RETRIES=2` reintentos con header `x-retry-count` antes de enviar a `q.dlq`.
+
+## Despliegue Paso a Paso en Ubuntu 24.04 LTS
+
+1. **Actualizar código y dependencias (Node.js v24):**
+   ```bash
+   git pull && npm install
+   ```
+2. **Aplicar esquema SQL manualmente (no toca `code_modules` legacy):**
+   ```bash
+   psql -h 127.0.0.1 -U postgres -d decompiler_db -f sql/002_v2_schema.sql
+   ```
+3. **Configurar `.env` a partir de `.env.example`:**
+   ```bash
+   cp .env.example .env
+   # Editar PG_PASSWORD y valores de entorno según el host
+   ```
+4. **Verificar tipos y pruebas unitarias locales:**
+   ```bash
+   npm run typecheck
+   npm test
+   ```
+5. **Ejecutar ingesta (AST determinista + cola `q.embed`):**
+   ```bash
+   npm run ingest -- epay/.next/server/app --project=epay --layer=backend_nextjs
+   npm run ingest -- epay/.next/static/chunks --project=epay --layer=frontend_react --bundle
+   ```
+6. **Ejecutar workers respetando candados `gpu-slot` / `cpu-slot`:**
+   ```bash
+   # GPU 940M (uno a la vez)
+   npm run worker -- --mode=embed
+   npm run worker -- --mode=triage
+
+   # CPU/RAM (uno a la vez; nunca day + nightly simultáneos)
+   npm run worker -- --mode=day
+   npm run worker -- --mode=nightly
+   npm run worker -- --mode=vision   # en espera de capturas UI
+   ```
+7. **Ensamblar candidatos reconstruidos:**
+   ```bash
+   npm run assemble -- --project=epay
+   ```
+
+## Roadmap
+
+- **`v2.1` (siguiente hito):** Panel web ligero de observabilidad (estado de colas, métricas `llm_executions_v2`, tasa de `prompt_eval_cached_count`, alertas de validación, estado de `runtime_locks_v2`) y disparo seguro de modos del worker respetando candados `gpu-slot` / `cpu-slot`.
+
+## Documentación Versionada y Sincronización
+
+- [docs/versions/v1.0.0.md](docs/versions/v1.0.0.md) — Histórico inmutable v1.0.0
+- [docs/versions/v1.1.0.md](docs/versions/v1.1.0.md) — Histórico inmutable v1.1.0 (estabilización previa a v2)
+- [docs/versions/v2.0.0.md](docs/versions/v2.0.0.md) — Histórico inmutable v2.0.0 (migración actual)
+- [docs/sync/LATEST_HANDOFF.md](docs/sync/LATEST_HANDOFF.md) — Reporte mutable de sincronización Gemini ↔ Antigravity

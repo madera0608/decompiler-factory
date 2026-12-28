@@ -1,366 +1,686 @@
 // src/infrastructure/ollama/OllamaClient.ts
-import type { DependencyGraph } from '../../domain/CodeModule.ts';
+// Cliente HTTP nativo (node:http, sin fetch/undici) para Ollama 0.40.26.
+
 import http from 'node:http';
+import {
+  ARCHITECT_DOCS_SCHEMA,
+  FIXED_SYSTEM_PROMPTS,
+  MODEL_PROFILES,
+  NIGHTLY_RECONSTRUCT_SCHEMA,
+} from '../../config/models.ts';
+import type {
+  ArchitectDocsResult,
+  DeterministicAstFacts,
+  FastExtractionResult,
+  LlmExecutionTelemetry,
+  NightlyReconstructionResult,
+  RagContextSnippet,
+  TriageResult,
+  TriageRoute,
+  VisionOcrResult,
+} from '../../domain/types.ts';
+import { estimateTokens } from '../ast/AstMetadataExtractor.ts';
+
+export interface OllamaRawResponse {
+  response?: string;
+  embeddings?: number[][];
+  done?: boolean;
+  done_reason?: string;
+  prompt_eval_count?: number;
+  prompt_eval_cached_count?: number;
+  eval_count?: number;
+  total_duration?: number;
+  error?: string;
+}
+
+export interface OllamaTransportRequest {
+  url: string;
+  payload: Record<string, unknown>;
+  stream: boolean;
+  timeoutMs: number;
+}
+
+export type OllamaTransport = (req: OllamaTransportRequest) => Promise<OllamaRawResponse>;
+
+export interface OllamaClientConfig {
+  baseUrl?: string;
+  numThread?: number;
+  timeoutMs?: number;
+  defaultNumCtx?: number;
+  nightlyExtendedCtx?: number;
+  nightlyExtendedPredict?: number;
+  models?: {
+    embed?: string;
+    triage?: string;
+    fastExtract?: string;
+    vision?: string;
+    architect?: string;
+    nightly?: string;
+  };
+  transport?: OllamaTransport;
+}
+
+export interface ChunkPromptInput {
+  filePath: string;
+  chunkName: string;
+  layer: string;
+  code: string;
+  astFacts: DeterministicAstFacts;
+  ragContext?: RagContextSnippet[];
+  isIndivisible?: boolean;
+}
+
+export interface EmbedBatchOutput {
+  embeddings: number[][];
+  telemetry: LlmExecutionTelemetry;
+}
+
+export interface StructuredLlmOutput<T> {
+  rawText: string;
+  parsed: T | null;
+  parseError: string | null;
+  telemetry: LlmExecutionTelemetry;
+}
+
+export interface NightlyReconstructionOutput extends StructuredLlmOutput<NightlyReconstructionResult> {
+  attempts: LlmExecutionTelemetry[];
+  retriedWithExtendedCtx: boolean;
+}
+
+function clamp(value: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, Math.floor(value)));
+}
+
+function nsToMs(totalDurationNs: number | undefined, fallbackMs: number): number {
+  if (typeof totalDurationNs === 'number' && Number.isFinite(totalDurationNs) && totalDurationNs > 0) {
+    return Math.round(totalDurationNs / 1_000_000);
+  }
+  return Math.max(0, Math.round(fallbackMs));
+}
+
+function formatVerifiedAstContext(facts: DeterministicAstFacts): string {
+  const lines: string[] = [];
+  if (facts.astRoutes.length > 0) lines.push(`routes: ${facts.astRoutes.join(', ')}`);
+  if (facts.astHttpMethods.length > 0) lines.push(`httpMethods: ${facts.astHttpMethods.join(', ')}`);
+  if (facts.astExports.length > 0) lines.push(`exports: ${facts.astExports.join(', ')}`);
+  if (facts.astLiterals.npmPackages.length > 0) {
+    lines.push(`packages: ${facts.astLiterals.npmPackages.join(', ')}`);
+  }
+  if (facts.astSqlArtifacts.usesMssql) {
+    lines.push(
+      `sql: mssql=true verbs=[${facts.astSqlArtifacts.verbs.join(',')}] sp=[${facts.astSqlArtifacts.storedProcedures.join(',')}] tables=[${facts.astSqlArtifacts.tables.join(',')}]`
+    );
+  }
+  if (facts.astLiterals.httpStatuses.length > 0) {
+    lines.push(`httpStatuses: ${facts.astLiterals.httpStatuses.join(', ')}`);
+  }
+  if (facts.astReactMeta.isClientComponent || facts.astReactMeta.hasJsx || facts.astReactMeta.hooks.length > 0) {
+    lines.push(
+      `react: client=${facts.astReactMeta.isClientComponent} server=${facts.astReactMeta.isServerComponent} jsx=${facts.astReactMeta.hasJsx} hooks=[${facts.astReactMeta.hooks.join(',')}]`
+    );
+  }
+  if (facts.astLiterals.envVars.length > 0) {
+    lines.push(`envVars: ${facts.astLiterals.envVars.join(', ')}`);
+  }
+  if (facts.astLiterals.headers.length > 0) {
+    lines.push(`headers: ${facts.astLiterals.headers.join(', ')}`);
+  }
+  lines.push(
+    `flags: async=${facts.astMetadata.hasAsync} tryCatch=${facts.astMetadata.hasTryCatch}`
+  );
+  return lines.join('\n');
+}
+
+function formatCompactRagContext(snippets: RagContextSnippet[] | undefined): string {
+  if (!snippets || snippets.length === 0) return '';
+  return snippets
+    .slice(0, 2)
+    .map(
+      (s, idx) =>
+        `[${idx + 1}] ${s.filePath} :: ${s.chunkName}\n${s.excerpt.slice(0, 350)}`
+    )
+    .join('\n---\n');
+}
+
+function tryParseJson<T>(raw: string): { parsed: T | null; parseError: string | null } {
+  const cleaned = raw
+    .trim()
+    .replace(/^```(?:json)?\s*\n?/i, '')
+    .replace(/\n?```$/i, '')
+    .trim();
+  if (!cleaned) {
+    return { parsed: null, parseError: 'Respuesta vacia de Ollama.' };
+  }
+  try {
+    return { parsed: JSON.parse(cleaned) as T, parseError: null };
+  } catch (err) {
+    return {
+      parsed: null,
+      parseError: err instanceof Error ? err.message : 'JSON invalido devuelto por Ollama.',
+    };
+  }
+}
+
 export class OllamaClient {
   private readonly baseUrl: string;
   private readonly numThread: number;
-  private readonly fastModel: string;
-  private readonly architectModel: string;
-  private readonly embedModel: string;
+  private readonly timeoutMs: number;
+  private readonly defaultNumCtx: number;
+  private readonly nightlyExtendedCtx: number;
+  private readonly nightlyExtendedPredict: number;
+  private readonly models: {
+    embed: string;
+    triage: string;
+    fastExtract: string;
+    vision: string;
+    architect: string;
+    nightly: string;
+  };
+  private readonly transport: OllamaTransport;
 
-  constructor() {
-    this.baseUrl = process.env.OLLAMA_BASE_URL || 'http://127.0.0.1:11434';
-    this.numThread = Number(process.env.OLLAMA_NUM_THREAD || 4);
-    this.fastModel = process.env.MODEL_FAST_JSON || 'qwen2.5-coder:1.5b';
-    this.architectModel = process.env.MODEL_ARCHITECT || 'qwen2:7b';
-    this.embedModel = process.env.MODEL_EMBED || 'nomic-embed-text';
+  constructor(config: OllamaClientConfig = {}) {
+    this.baseUrl = (config.baseUrl ?? 'http://127.0.0.1:11434').replace(/\/+$/, '');
+    this.numThread = config.numThread ?? 4;
+    this.timeoutMs = config.timeoutMs ?? 30 * 60 * 1000;
+    this.defaultNumCtx = config.defaultNumCtx ?? 2048;
+    this.nightlyExtendedCtx = config.nightlyExtendedCtx ?? 3072;
+    this.nightlyExtendedPredict = config.nightlyExtendedPredict ?? 1200;
+    this.models = {
+      embed: config.models?.embed ?? MODEL_PROFILES.embed.modelName,
+      triage: config.models?.triage ?? MODEL_PROFILES.triage.modelName,
+      fastExtract: config.models?.fastExtract ?? MODEL_PROFILES.fastExtract.modelName,
+      vision: config.models?.vision ?? MODEL_PROFILES.vision.modelName,
+      architect: config.models?.architect ?? MODEL_PROFILES.architect.modelName,
+      nightly: config.models?.nightly ?? MODEL_PROFILES.nightly.modelName,
+    };
+    this.transport =
+      config.transport ??
+      ((req) =>
+        req.stream
+          ? this.postStreamRequest(req.url, JSON.stringify(req.payload), req.timeoutMs)
+          : this.postJsonRequest(req.url, JSON.stringify(req.payload), req.timeoutMs));
   }
 
   /**
-   * Genera embeddings de 768 dimensiones usando nomic-embed-text
+   * Genera embeddings vector(1024) en lote via `/api/embed` (nunca `/api/embeddings`).
    */
-  async generateEmbedding(text: string): Promise<number[]> {
-    const response = await fetch(`${this.baseUrl}/api/embeddings`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        model: this.embedModel,
-        prompt: text.slice(0, 2800), // Evitar desbordar ventana de contexto
-      }),
-    });
-
-    if (!response.ok) {
-      throw new Error(`Error en embeddings Ollama: ${response.statusText}`);
-    }
-
-    const data = (await response.json()) as { embedding: number[] };
-    return data.embedding;
-  }
-
-  /**
-   * Extrae el mapa de dependencias en JSON estricto usando qwen2.5-coder:1.5b (11.10 tok/s)
-   */
-  async extractDependenciesJson(codeChunk: string): Promise<DependencyGraph> {
-
-    const safeChunk = codeChunk.slice(0, 3500);
-
-    const prompt = `Analiza el siguiente fragmento de código JavaScript transpilado/desempaquetado y extrae sus dependencias.
-Responde ÚNICAMENTE con un objeto JSON válido con esta estructura exacta, sin texto adicional ni bloques markdown:
-{
-  "imports": ["lista de módulos o rutas importadas"],
-  "exports": ["lista de funciones, clases o variables exportadas"],
-  "internalCalls": ["nombres de funciones internas invocadas"],
-  "externalApisOrDb": ["llamadas a fetch, axios, sql, stripe, auth, etc."]
-}
-
-Código a analizar:
-${safeChunk}`;
-
- /*   const response = await fetch(`${this.baseUrl}/api/generate`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        model: this.fastModel,
-        prompt,
-        format: 'json', // Fuerza salida JSON pura en Ollama
-        stream: false,
-        options: {
-          num_thread: this.numThread,
-          temperature: 0.1,
-        },
-      }),
-    });
-
-    if (!response.ok) {
-      throw new Error(`Error en qwen2.5-coder: ${response.statusText}`);
-    }
-
-    const data = (await response.json()) as { response: string };*/
-
-    const payload = JSON.stringify({
-      model: this.fastModel, // tu modelo 1.5B
-      prompt,
-      format: 'json',
-      stream: false,
-      options: {
-        num_thread: this.numThread,
-        temperature: 0.1,
-        num_ctx: 4096,
-      },
-    });
-
-    const data = await this.postJsonRequest(`${this.baseUrl}/api/generate`, payload);
-    try {
-      return JSON.parse(data) as DependencyGraph;
-    } catch {
-      return { imports: [], exports: [], internalCalls: [], externalApisOrDb: [] };
-    }
-  }
-
-  /**
-   * Reconstruye TypeScript y genera Documentación Markdown usando qwen2:7b (1.87 tok/s)
-   * Sin timeout corto para soportar generación lenta en CPU.
-   */
-  async reconstructAndDocument(
-    codeChunk: string,
-    ragContext: string,
-    layer: string
-  ): Promise<{ typescript: string; markdown: string }> {
-    const prompt = `Actúa como un Arquitecto de Software Forense. Estás reconstruyendo código perdido de un proyecto Next.js (${layer}).
-A partir del siguiente código JavaScript compilado/ofuscado y del contexto de módulos relacionados (RAG):
-1. Reescribe el código COMPLETO en TypeScript limpio, moderno y bien tipado.
-2. REGLAS ESTRICTAS DE FIDELIDAD:
-   - NO resumas ni omitas ninguna línea de lógica, validación, sentencia SQL ni bloque try/catch.
-   - Mantén intactos los nombres de columnas SQL, propiedades JSON, rutas, códigos de estado HTTP (400, 401, 404, 500) y el uso de NextResponse.
-   - Renombra únicamente variables locales ofuscadas (a, b, e) por nombres descriptivos.
-3. Redacta documentación técnica en Markdown explicando: propósito del módulo, reglas de negocio detectadas, entradas/salidas y puntos seguros para modificar.
-
-Separa estrictamente ambas respuestas usando exactamente estas etiquetas:
-===TYPESCRIPT_START===
-(aquí el código TypeScript completo)
-===TYPESCRIPT_END===
-
-===MARKDOWN_START===
-(aquí la documentación Markdown)
-===MARKDOWN_END===
-
-Contexto de módulos relacionados (RAG):
-${ragContext}
-
-Código fuente compilado a reconstruir:
-${codeChunk}`;
-
-    const payload = JSON.stringify({
-      model: this.architectModel,
-      prompt,
-      stream: true,
-      options: {
-        num_thread: this.numThread,
-        temperature: 0.2,
-        num_ctx: 3072,     // Acelera la evaluación inicial del prompt en CPU
-        num_predict: 3500, // Suficiente para código largo + documentación
-      },
-    });
-
-    const fullResponse = await this.postStreamRequest(`${this.baseUrl}/api/generate`, payload);
-    return this.parseArchitectOutput(fullResponse);
-  }
-
-  private postStreamRequest(endpointUrl: string, bodyPayload: string): Promise<string> {
-    return new Promise((resolve, reject) => {
-      const url = new URL(endpointUrl);
-      const req = http.request(
-        {
-          hostname: url.hostname,
-          port: url.port || 11434,
-          path: url.pathname,
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'Content-Length': Buffer.byteLength(bodyPayload),
-          },
-          timeout: 30 * 60 * 1000, // 30 minutos sin límite de 5 min de undici
-        },
-        (res) => {
-          if (!res.statusCode || res.statusCode < 200 || res.statusCode >= 300) {
-            reject(new Error(`Error en qwen2:7b: HTTP ${res.statusCode}`));
-            res.resume();
-            return;
-          }
-
-          let fullResponse = '';
-          let buffer = '';
-          let tokenCount = 0;
-
-          res.on('data', (chunk: Buffer) => {
-            buffer += chunk.toString('utf-8');
-            const lines = buffer.split('\n');
-            buffer = lines.pop() ?? '';
-
-            for (const line of lines) {
-              if (!line.trim()) continue;
-              try {
-                const parsed = JSON.parse(line) as { response?: string };
-                if (parsed.response) {
-                  fullResponse += parsed.response;
-                  tokenCount++;
-                  if (tokenCount % 50 === 0) {
-                    process.stdout.write('.');
-                  }
-                }
-              } catch {
-                // Ignorar líneas incompletas
-              }
-            }
-          });
-
-          res.on('end', () => {
-            console.log(`\n[Ollama] Generación finalizada (${tokenCount} tokens).`);
-            resolve(fullResponse);
-          });
-
-          res.on('error', reject);
-        }
-      );
-
-      req.on('timeout', () => {
-        req.destroy(new Error('Timeout de 30 minutos excedido esperando a Ollama'));
-      });
-
-      req.on('error', reject);
-      req.write(bodyPayload);
-      req.end();
-    });
-  }
-
-  /**
-     * Paso 1: Reconstruye ÚNICAMENTE el código fuente en TypeScript limpio
-     */
-  async reconstructCode(
-    codeChunk: string,
-    ragContext: string,
-    layer: string
-  ): Promise<string> {
-    const prompt = `Contexto de módulos relacionados (RAG):
-${ragContext}
-
-Código JavaScript compilado (${layer}):
-${codeChunk}
-
----
-TAREA ÚNICA:
-Reescribe el código JavaScript anterior a TypeScript limpio, moderno y bien tipado para Next.js.
-REGLAS ESTRICTAS:
-- Devuelve ÚNICAMENTE código TypeScript válido. No escribas explicaciones, saludos ni resumen en texto plano.
-- NO omitas ni resumas ninguna validación, consulta SQL, llamada a pasarelas (Stripe, Plaid, Square) ni bloques try/catch.
-- Mantén intactos los nombres de columnas SQL, propiedades JSON, rutas y códigos de estado HTTP (400, 401, 404, 500).
-- Renombra únicamente variables locales minificadas (a, b, e) por nombres descriptivos.`;
-
-    const payload = JSON.stringify({
-      model: this.architectModel,
-      prompt,
-      stream: true,
-      options: {
-        num_thread: this.numThread,
-        temperature: 0.1,
-        num_ctx: 4096,
-        num_predict: 2500,
-      },
-    });
-
-    const rawOutput = await this.postStreamRequest(`${this.baseUrl}/api/generate`, payload);
-    return this.extractCleanCode(rawOutput);
-  }
-
-  /**
-   * Paso 2: Genera la documentación en español leyendo el TypeScript ya reconstruido
-   */
-  async generateDocumentation(
-    reconstructedTs: string,
-    ragContext: string,
-    layer: string
-  ): Promise<string> {
-    const prompt = `Contexto de módulos relacionados (RAG):
-${ragContext}
-
-Código TypeScript reconstruido (${layer}):
-${reconstructedTs.slice(0, 4500)}
-
----
-TAREA ÚNICA:
-Redacta documentación técnica clara en español y en formato Markdown sobre el código TypeScript anterior.
-Incluye exactamente estas secciones:
-### Propósito del Módulo
-### Reglas de Negocio Detectadas
-### Entradas y Salidas (Parámetros, SQL y Respuestas HTTP)
-### Puntos Seguros para Modificar`;
-
-    const payload = JSON.stringify({
-      model: this.architectModel,
-      prompt,
-      stream: true,
-      options: {
-        num_thread: this.numThread,
-        temperature: 0.2,
-        num_ctx: 4096,
-        num_predict: 1200,
-      },
-    });
-
-    const rawDoc = await this.postStreamRequest(`${this.baseUrl}/api/generate`, payload);
-    return rawDoc.trim();
-  }
-
-  private extractCleanCode(raw: string): string {
-    // Si el modelo envolvió el código en bloques markdown ```ts ... ```, extraer su interior
-    const codeBlockMatch = raw.match(/```(?:typescript|ts|tsx|javascript|js)?\s*\n([\s\S]*?)```/);
-    if (codeBlockMatch?.[1]) {
-      return codeBlockMatch[1].trim();
-    }
-    return raw
-      .replace(/^```(typescript|ts|tsx)?\n/gm, '')
-      .replace(/```$/gm, '')
-      .trim();
-  }
-
-  private parseArchitectOutput(raw: string): { typescript: string; markdown: string } {
-    const tsMatch = raw.match(/===TYPESCRIPT_START===([\s\S]*?)===TYPESCRIPT_END===/);
-    const mdMatch = raw.match(/===MARKDOWN_START===([\s\S]*?)===MARKDOWN_END===/);
-
-    if (tsMatch?.[1]) {
-      const cleanTs = tsMatch[1]
-        .replace(/^```(typescript|ts|tsx)?\n/gm, '')
-        .replace(/```$/gm, '')
-        .trim();
-      const cleanMd = (mdMatch?.[1] ?? 'Documentación no generada en formato estándar.').trim();
-      return { typescript: cleanTs, markdown: cleanMd };
-    }
-
-    // Respaldo si el modelo respondió con bloques markdown estándar ```ts ... ``` sin etiquetas
-    const codeBlockMatch = raw.match(/```(?:typescript|ts|tsx)?\n([\s\S]*?)```/);
-    if (codeBlockMatch?.[1]) {
-      const cleanTs = codeBlockMatch[1].trim();
-      const remainingText = raw.replace(codeBlockMatch[0], '').trim();
+  async embedBatch(texts: string[], keepAlive?: string | number): Promise<EmbedBatchOutput> {
+    if (texts.length === 0) {
       return {
-        typescript: cleanTs,
-        markdown: remainingText || 'Documentación extraída sin etiquetas estándar.',
+        embeddings: [],
+        telemetry: {
+          modelName: this.models.embed,
+          endpoint: '/api/embed',
+          taskType: 'embed',
+          isRetry: false,
+          doneReason: 'stop',
+          promptEvalCount: 0,
+          promptEvalCachedCount: 0,
+          evalCount: 0,
+          durationMs: 0,
+          numCtx: this.defaultNumCtx,
+          numPredict: null,
+          numGpu: null,
+          status: 'OK',
+          errorMessage: null,
+        },
       };
     }
 
+    const payload: Record<string, unknown> = {
+      model: this.models.embed,
+      input: texts,
+      truncate: true,
+      keep_alive: keepAlive ?? MODEL_PROFILES.embed.keepAlive,
+      options: {
+        num_ctx: this.defaultNumCtx,
+      },
+    };
+
+    const start = Date.now();
+    const raw = await this.transport({
+      url: `${this.baseUrl}/api/embed`,
+      payload,
+      stream: false,
+      timeoutMs: this.timeoutMs,
+    });
+    const elapsed = Date.now() - start;
+
+    const embeddings = raw.embeddings ?? [];
+    if (embeddings.length !== texts.length) {
+      throw new Error(
+        `Ollama /api/embed devolvio ${embeddings.length} vectores para ${texts.length} entradas.`
+      );
+    }
+
+    const expectedDims = MODEL_PROFILES.embed.embeddingDimensions ?? 1024;
+    for (const vec of embeddings) {
+      if (vec.length !== expectedDims) {
+        throw new Error(
+          `Dimension de embedding inesperada: ${vec.length} (se esperaba ${expectedDims}).`
+        );
+      }
+    }
+
+    const telemetry: LlmExecutionTelemetry = {
+      modelName: this.models.embed,
+      endpoint: '/api/embed',
+      taskType: 'embed',
+      isRetry: false,
+      doneReason: raw.done_reason ?? 'stop',
+      promptEvalCount: raw.prompt_eval_count ?? null,
+      promptEvalCachedCount: raw.prompt_eval_cached_count ?? null,
+      evalCount: raw.eval_count ?? null,
+      durationMs: nsToMs(raw.total_duration, elapsed),
+      numCtx: this.defaultNumCtx,
+      numPredict: null,
+      numGpu: null,
+      status: 'OK',
+      errorMessage: null,
+    };
+
+    return { embeddings, telemetry };
+  }
+
+  /**
+   * Descarga explicitamente un modelo de VRAM/RAM (`keep_alive: 0`).
+   */
+  async unloadModel(role: 'embed' | 'triage'): Promise<void> {
+    if (role === 'embed') {
+      await this.transport({
+        url: `${this.baseUrl}/api/embed`,
+        payload: { model: this.models.embed, input: [], keep_alive: 0 },
+        stream: false,
+        timeoutMs: 30_000,
+      });
+      return;
+    }
+
+    await this.transport({
+      url: `${this.baseUrl}/api/generate`,
+      payload: { model: this.models.triage, prompt: '', keep_alive: 0, stream: false },
+      stream: false,
+      timeoutMs: 30_000,
+    });
+  }
+
+  /**
+   * Triage en GPU 940M (`qwen3:0.6b`) con `"think": false` en la raiz del JSON.
+   */
+  async triageChunk(input: ChunkPromptInput): Promise<StructuredLlmOutput<TriageResult>> {
+    const profile = MODEL_PROFILES.triage;
+    const prompt = [
+      `Archivo: ${input.filePath} | Fragmento: ${input.chunkName} | Capa: ${input.layer}`,
+      'Hechos AST verificados:',
+      formatVerifiedAstContext(input.astFacts),
+      'Codigo:',
+      input.code,
+    ].join('\n\n');
+
+    const payload: Record<string, unknown> = {
+      model: this.models.triage,
+      system: FIXED_SYSTEM_PROMPTS.triage,
+      prompt,
+      think: false, // Obligatorio en la raiz (nunca en options)
+      format: 'json',
+      stream: false,
+      keep_alive: profile.keepAlive,
+      options: {
+        num_ctx: this.defaultNumCtx,
+        num_predict: profile.numPredict,
+        temperature: 0,
+      },
+    };
+
+    return this.executeStructuredGenerate<TriageResult>({
+      payload,
+      stream: false,
+      modelName: this.models.triage,
+      taskType: 'triage',
+      numCtx: this.defaultNumCtx,
+      numPredict: profile.numPredict,
+      numGpu: null,
+      isRetry: false,
+      normalize: (parsed) => {
+        const route = parsed.route;
+        const validRoute: TriageRoute =
+          route === 'extract_fast' ||
+          route === 'docs_architect' ||
+          route === 'reconstruct_nightly'
+            ? route
+            : 'docs_architect';
+        return {
+          route: validRoute,
+          complexity:
+            parsed.complexity === 'low' ||
+            parsed.complexity === 'medium' ||
+            parsed.complexity === 'high'
+              ? parsed.complexity
+              : 'medium',
+          domain: typeof parsed.domain === 'string' ? parsed.domain : 'general',
+          reason: typeof parsed.reason === 'string' ? parsed.reason : '',
+          needsReconstruction:
+            typeof parsed.needsReconstruction === 'boolean'
+              ? parsed.needsReconstruction
+              : validRoute === 'reconstruct_nightly',
+        };
+      },
+    });
+  }
+
+  /**
+   * Desofuscacion rapida y extractos en CPU/RAM (`qwen2.5-coder:1.5b`, `num_gpu: 0`).
+   */
+  async extractFastDeobfuscation(
+    input: ChunkPromptInput
+  ): Promise<StructuredLlmOutput<FastExtractionResult>> {
+    const profile = MODEL_PROFILES.fastExtract;
+    const prompt = [
+      `Archivo: ${input.filePath} | Fragmento: ${input.chunkName} | Capa: ${input.layer}`,
+      'Hechos AST verificados:',
+      formatVerifiedAstContext(input.astFacts),
+      'Codigo:',
+      input.code,
+    ].join('\n\n');
+
+    const payload: Record<string, unknown> = {
+      model: this.models.fastExtract,
+      system: FIXED_SYSTEM_PROMPTS.fastExtract,
+      prompt,
+      format: 'json',
+      stream: true,
+      keep_alive: profile.keepAlive,
+      options: {
+        num_gpu: 0,
+        num_thread: this.numThread,
+        num_ctx: this.defaultNumCtx,
+        num_predict: profile.numPredict,
+        temperature: 0,
+      },
+    };
+
+    return this.executeStructuredGenerate<FastExtractionResult>({
+      payload,
+      stream: true,
+      modelName: this.models.fastExtract,
+      taskType: 'extract_fast',
+      numCtx: this.defaultNumCtx,
+      numPredict: profile.numPredict,
+      numGpu: 0,
+      isRetry: false,
+    });
+  }
+
+  /**
+   * Arquitecto/documentador principal en CPU/RAM (`granite4:tiny-h`, `num_gpu: 0`).
+   * REGLA CRITICA: JSON Schema SOLO en `format`, NUNCA duplicado en `system` ni `prompt`.
+   */
+  async analyzeAndDocumentArchitect(
+    input: ChunkPromptInput
+  ): Promise<StructuredLlmOutput<ArchitectDocsResult>> {
+    const profile = MODEL_PROFILES.architect;
+    const rag = formatCompactRagContext(input.ragContext);
+    const sections = [
+      `Archivo: ${input.filePath} | Fragmento: ${input.chunkName} | Capa: ${input.layer}`,
+      'Hechos AST verificados:',
+      formatVerifiedAstContext(input.astFacts),
+    ];
+    if (rag) {
+      sections.push('Contexto relacionado:', rag);
+    }
+    sections.push('Codigo:', input.code);
+    sections.push('Documenta este modulo en espanol de forma concisa.');
+
+    const payload: Record<string, unknown> = {
+      model: this.models.architect,
+      system: FIXED_SYSTEM_PROMPTS.architect,
+      prompt: sections.join('\n\n'),
+      format: ARCHITECT_DOCS_SCHEMA,
+      stream: true,
+      keep_alive: profile.keepAlive,
+      options: {
+        num_gpu: 0,
+        num_thread: this.numThread,
+        num_ctx: this.defaultNumCtx,
+        num_predict: 800,
+        temperature: 0,
+      },
+    };
+
+    return this.executeStructuredGenerate<ArchitectDocsResult>({
+      payload,
+      stream: true,
+      modelName: this.models.architect,
+      taskType: 'docs_architect',
+      numCtx: this.defaultNumCtx,
+      numPredict: 800,
+      numGpu: 0,
+      isRetry: false,
+    });
+  }
+
+  /**
+   * Reconstruccion pesada TypeScript/TSX en lotes nocturnos (`qwen2.5-coder:7b`, `num_gpu: 0`).
+   * Calcula `num_predict = clamp(numCtx - estimatedPromptTokens - 64, 400, maxPredict)`.
+   * Permite 1 reintento con contexto extendido solo si `done_reason === 'length'` en bloque indivisible.
+   */
+  async reconstructHeavyTypeScript(
+    input: ChunkPromptInput
+  ): Promise<NightlyReconstructionOutput> {
+    const profile = MODEL_PROFILES.nightly;
+    const rag = formatCompactRagContext(input.ragContext);
+    const sections = [
+      `Archivo: ${input.filePath} | Fragmento: ${input.chunkName} | Capa: ${input.layer}`,
+      'Hechos AST verificados (preservar todos):',
+      formatVerifiedAstContext(input.astFacts),
+    ];
+    if (rag) {
+      sections.push('Contexto relacionado:', rag);
+    }
+    sections.push('Codigo JS compilado a reconstruir a TypeScript/TSX:', input.code);
+    const prompt = sections.join('\n\n');
+
+    const estimatedPromptTokens = estimateTokens(
+      `${FIXED_SYSTEM_PROMPTS.nightly}\n${prompt}`
+    );
+
+    const runAttempt = async (
+      numCtx: number,
+      maxPredict: number,
+      isRetry: boolean
+    ): Promise<StructuredLlmOutput<NightlyReconstructionResult>> => {
+      const dynamicPredict = clamp(numCtx - estimatedPromptTokens - 64, 400, maxPredict);
+      const payload: Record<string, unknown> = {
+        model: this.models.nightly,
+        system: FIXED_SYSTEM_PROMPTS.nightly,
+        prompt,
+        format: NIGHTLY_RECONSTRUCT_SCHEMA,
+        stream: true,
+        keep_alive: profile.keepAlive,
+        options: {
+          num_gpu: 0,
+          num_thread: this.numThread,
+          num_ctx: numCtx,
+          num_predict: dynamicPredict,
+          temperature: 0,
+        },
+      };
+
+      return this.executeStructuredGenerate<NightlyReconstructionResult>({
+        payload,
+        stream: true,
+        modelName: this.models.nightly,
+        taskType: 'reconstruct_nightly',
+        numCtx,
+        numPredict: dynamicPredict,
+        numGpu: 0,
+        isRetry,
+      });
+    };
+
+    const attempts: LlmExecutionTelemetry[] = [];
+    const baseMaxPredict = profile.numPredict ?? 900;
+    let output = await runAttempt(this.defaultNumCtx, baseMaxPredict, false);
+    attempts.push(output.telemetry);
+
+    let retriedWithExtendedCtx = false;
+    const isIndivisible = Boolean(input.isIndivisible ?? input.astFacts.astMetadata.isIndivisible);
+    if (output.telemetry.doneReason === 'length' && isIndivisible) {
+      retriedWithExtendedCtx = true;
+      output = await runAttempt(
+        this.nightlyExtendedCtx,
+        this.nightlyExtendedPredict,
+        true
+      );
+      attempts.push(output.telemetry);
+    }
+
     return {
-      typescript: raw.trim(),
-      markdown: 'Documentación no generada en formato estándar.',
+      ...output,
+      attempts,
+      retriedWithExtendedCtx,
     };
   }
 
-  private postJsonRequest(endpointUrl: string, bodyPayload: string): Promise<string> {
+  /**
+   * Vision/OCR en espanol (`qwen3.5:2b-q4_K_M`, `num_gpu: 0`, `"think": false` en raiz).
+   * En espera de capturas UI en `q.vision.ocr`.
+   */
+  async describeUiScreenshot(input: {
+    imageBase64: string;
+    routeHint?: string;
+  }): Promise<StructuredLlmOutput<VisionOcrResult>> {
+    const profile = MODEL_PROFILES.vision;
+    const hintLine = input.routeHint
+      ? `Ruta sugerida: ${input.routeHint}.`
+      : 'Sin ruta sugerida.';
+    const prompt = `${hintLine}\nDescribe unicamente los elementos, textos, botones y columnas claramente visibles en esta captura UI en espanol.`;
+
+    const payload: Record<string, unknown> = {
+      model: this.models.vision,
+      system: FIXED_SYSTEM_PROMPTS.vision,
+      prompt,
+      images: [input.imageBase64],
+      think: false, // Obligatorio en la raiz (nunca en options)
+      format: 'json',
+      stream: false,
+      keep_alive: profile.keepAlive,
+      options: {
+        num_gpu: 0,
+        num_thread: this.numThread,
+        num_ctx: this.defaultNumCtx,
+        num_predict: 250,
+        temperature: 0,
+      },
+    };
+
+    return this.executeStructuredGenerate<VisionOcrResult>({
+      payload,
+      stream: false,
+      modelName: this.models.vision,
+      taskType: 'vision_ocr',
+      numCtx: this.defaultNumCtx,
+      numPredict: 250,
+      numGpu: 0,
+      isRetry: false,
+    });
+  }
+
+  private async executeStructuredGenerate<T>(params: {
+    payload: Record<string, unknown>;
+    stream: boolean;
+    modelName: string;
+    taskType: string;
+    numCtx: number;
+    numPredict: number | null;
+    numGpu: number | null;
+    isRetry: boolean;
+    normalize?: (parsed: Partial<T>) => T;
+  }): Promise<StructuredLlmOutput<T>> {
+    const start = Date.now();
+    const raw = await this.transport({
+      url: `${this.baseUrl}/api/generate`,
+      payload: params.payload,
+      stream: params.stream,
+      timeoutMs: this.timeoutMs,
+    });
+    const elapsed = Date.now() - start;
+
+    const rawText = raw.response ?? '';
+    const jsonResult = tryParseJson<T>(rawText);
+    const parsed =
+      jsonResult.parsed !== null && params.normalize
+        ? params.normalize(jsonResult.parsed as Partial<T>)
+        : jsonResult.parsed;
+
+    const doneReason = raw.done_reason ?? null;
+    const hasWarning = jsonResult.parseError !== null || doneReason !== 'stop';
+
+    const telemetry: LlmExecutionTelemetry = {
+      modelName: params.modelName,
+      endpoint: '/api/generate',
+      taskType: params.taskType,
+      isRetry: params.isRetry,
+      doneReason,
+      promptEvalCount: raw.prompt_eval_count ?? null,
+      promptEvalCachedCount: raw.prompt_eval_cached_count ?? null,
+      evalCount: raw.eval_count ?? null,
+      durationMs: nsToMs(raw.total_duration, elapsed),
+      numCtx: params.numCtx,
+      numPredict: params.numPredict,
+      numGpu: params.numGpu,
+      status: hasWarning ? 'VALIDATION_WARNING' : 'OK',
+      errorMessage: jsonResult.parseError,
+    };
+
+    return {
+      rawText,
+      parsed,
+      parseError: jsonResult.parseError,
+      telemetry,
+    };
+  }
+
+  /**
+   * Peticion HTTP JSON sin streaming usando `node:http` (timeout configurable, default 30 min).
+   */
+  postJsonRequest(
+    endpointUrl: string,
+    bodyPayload: string,
+    timeoutMs: number = this.timeoutMs
+  ): Promise<OllamaRawResponse> {
     return new Promise((resolve, reject) => {
       const url = new URL(endpointUrl);
       const req = http.request(
         {
           hostname: url.hostname,
           port: url.port || 11434,
-          path: url.pathname,
+          path: `${url.pathname}${url.search}`,
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
             'Content-Length': Buffer.byteLength(bodyPayload),
           },
-          timeout: 30 * 60 * 1000, // 30 minutos
+          timeout: timeoutMs,
         },
         (res) => {
           let data = '';
-          res.on('data', (chunk: Buffer) => {
-            data += chunk.toString('utf-8');
+          res.setEncoding('utf-8');
+          res.on('data', (chunk: string) => {
+            data += chunk;
           });
           res.on('end', () => {
             if (!res.statusCode || res.statusCode < 200 || res.statusCode >= 300) {
-              reject(new Error(`Error HTTP ${res.statusCode} en Ollama: ${data}`));
+              reject(new Error(`Error HTTP ${res.statusCode ?? 'desconocido'} en Ollama: ${data}`));
               return;
             }
             try {
-              const parsed = JSON.parse(data) as { response?: string };
-              resolve(parsed.response ?? '');
+              const parsed = JSON.parse(data) as OllamaRawResponse;
+              if (parsed.error) {
+                reject(new Error(`Error de Ollama: ${parsed.error}`));
+                return;
+              }
+              resolve(parsed);
             } catch (err) {
               reject(err);
             }
@@ -370,7 +690,7 @@ Incluye exactamente estas secciones:
       );
 
       req.on('timeout', () => {
-        req.destroy(new Error('Timeout de 30 minutos excedido en Ollama'));
+        req.destroy(new Error(`Timeout de ${timeoutMs}ms excedido esperando a Ollama`));
       });
       req.on('error', reject);
       req.write(bodyPayload);
@@ -378,4 +698,106 @@ Incluye exactamente estas secciones:
     });
   }
 
+  /**
+   * Peticion HTTP NDJSON en streaming usando `node:http` (captura telemetria final real).
+   */
+  postStreamRequest(
+    endpointUrl: string,
+    bodyPayload: string,
+    timeoutMs: number = this.timeoutMs
+  ): Promise<OllamaRawResponse> {
+    return new Promise((resolve, reject) => {
+      const url = new URL(endpointUrl);
+      const req = http.request(
+        {
+          hostname: url.hostname,
+          port: url.port || 11434,
+          path: `${url.pathname}${url.search}`,
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Content-Length': Buffer.byteLength(bodyPayload),
+          },
+          timeout: timeoutMs,
+        },
+        (res) => {
+          if (!res.statusCode || res.statusCode < 200 || res.statusCode >= 300) {
+            let errData = '';
+            res.on('data', (c: Buffer) => {
+              errData += c.toString('utf-8');
+            });
+            res.on('end', () => {
+              reject(
+                new Error(`Error HTTP ${res.statusCode ?? 'desconocido'} en Ollama stream: ${errData}`)
+              );
+            });
+            return;
+          }
+
+          let fullResponse = '';
+          let buffer = '';
+          let finalMeta: OllamaRawResponse = {};
+          let streamError: string | null = null;
+
+          res.setEncoding('utf-8');
+          res.on('data', (chunk: string) => {
+            buffer += chunk;
+            const lines = buffer.split('\n');
+            buffer = lines.pop() ?? '';
+
+            for (const line of lines) {
+              const trimmed = line.trim();
+              if (!trimmed) continue;
+              try {
+                const parsed = JSON.parse(trimmed) as OllamaRawResponse;
+                if (parsed.error) {
+                  streamError = parsed.error;
+                }
+                if (typeof parsed.response === 'string') {
+                  fullResponse += parsed.response;
+                }
+                if (parsed.done) {
+                  finalMeta = parsed;
+                }
+              } catch {
+                // Ignorar lineas fragmentadas hasta que llegue el salto de linea completo
+              }
+            }
+          });
+
+          res.on('end', () => {
+            if (buffer.trim()) {
+              try {
+                const parsed = JSON.parse(buffer.trim()) as OllamaRawResponse;
+                if (parsed.error) streamError = parsed.error;
+                if (typeof parsed.response === 'string') fullResponse += parsed.response;
+                if (parsed.done) finalMeta = parsed;
+              } catch {
+                // Residual no JSON ignorado
+              }
+            }
+
+            if (streamError) {
+              reject(new Error(`Error en stream de Ollama: ${streamError}`));
+              return;
+            }
+
+            resolve({
+              ...finalMeta,
+              response: fullResponse,
+            });
+          });
+
+          res.on('error', reject);
+        }
+      );
+
+      req.on('timeout', () => {
+        req.destroy(new Error(`Timeout de ${timeoutMs}ms excedido en stream de Ollama`));
+      });
+      req.on('error', reject);
+      req.write(bodyPayload);
+      req.end();
+    });
+  }
 }

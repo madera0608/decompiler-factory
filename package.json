@@ -1,13 +1,24 @@
 {
   "name": "decompiler-factory",
-  "version": "1.0.0",
-  "description": "",
-  "main": "index.js",
-"scripts": {
-    "ingest": "node --env-file=.env --import tsx src/presentation/ingest.ts",
-    "worker": "node --env-file=.env --import tsx src/presentation/worker.ts"
+  "version": "2.0.0",
+  "description": "Pipeline AST + RAG + Ollama 0.40.26 multi-modelo para ingenieria inversa de Next.js / React (epay)",
+  "main": "src/workers/runWorker.ts",
+  "scripts": {
+    "ingest": "node --env-file=.env --import tsx src/workers/ingest.ts",
+    "worker": "node --env-file=.env --import tsx src/workers/runWorker.ts",
+    "assemble": "node --env-file=.env --import tsx src/workers/assemble.ts",
+    "test": "node --import tsx --test tests/*.test.ts",
+    "typecheck": "tsc --noEmit"
   },
-  "keywords": [],
+  "keywords": [
+    "ast",
+    "babel",
+    "decompiler",
+    "nextjs",
+    "ollama",
+    "pgvector",
+    "rabbitmq"
+  ],
   "author": "",
   "license": "ISC",
   "type": "module",
@@ -20,7 +31,6 @@
     "pg": "^8.23.1",
     "pgvector": "^0.3.1",
     "prettier": "^3.10.1",
-    "ts-morph": "^28.0.0",
     "webcrack": "^2.16.0"
   },
   "devDependencies": {
