@@ -1,5 +1,5 @@
 // src/workers/runWorker.ts
-// Unico lanzador parametrizado v2.0.3: --mode=embed|triage|day|vision|nightly [--exit-when-empty]
+// Unico lanzador parametrizado v2.0.4: --mode=embed|triage|day|vision|nightly [--exit-when-empty]
 
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
@@ -330,33 +330,8 @@ function formatArchitectMarkdown(
   return `${sections.join('\n\n')}\n`;
 }
 
-function formatReconstructionReport(
-  chunkName: string,
-  summary: string,
-  notes: string[],
-  report: ValidationReportV2
-): string {
-  const lines = [
-    `\n\n---\n## Reconstruccion Nocturna (${chunkName})`,
-    summary || 'Sin resumen adicional.',
-  ];
-  if (notes.length > 0) {
-    lines.push('### Notas de Preservacion', ...notes.map((n) => `- ${n}`));
-  }
-  if (!report.isValid || report.warnings.length > 0) {
-    lines.push('### Validacion');
-    for (const err of [
-      ...report.syntaxErrors,
-      ...report.missingArtifacts,
-      ...report.llmErrors,
-    ]) {
-      lines.push(`- ERROR: ${err}`);
-    }
-    for (const warn of report.warnings) {
-      lines.push(`- WARN: ${warn}`);
-    }
-  }
-  return `${lines.join('\n')}\n`;
+function buildFallbackTsContent(module: CodeModuleRecordV2): string {
+  return `// Fallback a raw_ast_code: reconstructed_ts invalido o trivial (${module.chunkName})\n${module.rawAstCode}\n`;
 }
 
 async function writeCandidateFiles(
@@ -782,9 +757,17 @@ async function runDayMode(
           validation.isValid ? 'EXTRACT_FAST_DONE' : 'NEEDS_REVIEW'
         );
 
-        if (reconstructedTs.trim().length > 0 && validator.checkTypeScriptSyntax(reconstructedTs, mod.layer === 'frontend_react' || mod.astReactMeta.hasJsx).length === 0) {
-          await writeCandidateFiles(env, mod, reconstructedTs, null);
-        }
+        const isReact = mod.layer === 'frontend_react' || mod.astReactMeta.hasJsx;
+        const tsPassesBabel =
+          reconstructedTs.trim().length > 0 &&
+          validator.checkTypeScriptSyntax(reconstructedTs, isReact).length === 0;
+        // v2.0.4: emitir siempre el .ts (reconstruido valido o fallback comentado a raw_ast_code)
+        await writeCandidateFiles(
+          env,
+          mod,
+          tsPassesBabel ? reconstructedTs : buildFallbackTsContent(mod),
+          null
+        );
 
         const escalateToDocs = shouldSendToArchitectDocs(mod);
         if (escalateToDocs) {
@@ -952,8 +935,10 @@ export async function processNightlyMessage(
     ollama: Pick<OllamaClient, 'reconstructHeavyTypeScript'>;
     repo: Pick<
       PostgresRepoV2,
-      'getModuleById' | 'findSimilarModules' | 'recordLlmExecution' | 'saveNightlyReconstruction'
-    >;
+      'getModuleById' | 'recordLlmExecution' | 'saveNightlyReconstruction'
+    > & {
+      findSimilarModules?: PostgresRepoV2['findSimilarModules'];
+    };
     queue: Pick<RabbitMQTopology, 'publish'>;
     validator: CodeValidatorService;
     writeFiles?: boolean;
@@ -964,14 +949,13 @@ export async function processNightlyMessage(
     return { valid: false, enqueuedDocs: false };
   }
 
-  const ragContext = await deps.repo.findSimilarModules(mod.id, mod.projectName, 2);
+  // v2.0.4: Aislamiento RAG en reconstruccion de codigo (sin codigo de otros chunks).
   const output = await deps.ollama.reconstructHeavyTypeScript({
     filePath: mod.filePath,
     chunkName: mod.chunkName,
     layer: mod.layer,
     code: mod.rawAstCode,
     astFacts: mod,
-    ragContext,
     isIndivisible: mod.astMetadata.isIndivisible,
   });
 
@@ -1029,8 +1013,17 @@ export async function processNightlyMessage(
     validation.isValid ? 'COMPLETED' : 'NEEDS_REVIEW'
   );
 
-  if (deps.writeFiles !== false && reconstructedTs.trim().length > 0 && deps.validator.checkTypeScriptSyntax(reconstructedTs, mod.layer === 'frontend_react' || mod.astReactMeta.hasJsx).length === 0) {
-    await writeCandidateFiles(deps.env, mod, reconstructedTs, null);
+  if (deps.writeFiles !== false) {
+    const isReact = mod.layer === 'frontend_react' || mod.astReactMeta.hasJsx;
+    const tsPassesBabel =
+      reconstructedTs.trim().length > 0 &&
+      deps.validator.checkTypeScriptSyntax(reconstructedTs, isReact).length === 0;
+    await writeCandidateFiles(
+      deps.env,
+      mod,
+      tsPassesBabel ? reconstructedTs : buildFallbackTsContent(mod),
+      null
+    );
   }
 
   let enqueuedDocs = false;

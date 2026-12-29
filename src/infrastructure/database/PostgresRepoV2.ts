@@ -315,6 +315,9 @@ export class PostgresRepoV2 {
         target.chunk_name,
         target.file_path,
         target.layer,
+        target.ast_exports,
+        COALESCE((target.ast_sql_artifacts->>'usesMssql')::boolean, false) AS uses_mssql,
+        COALESCE(target.ast_sql_artifacts->'storedProcedures', '[]'::jsonb) AS stored_procedures,
         COALESCE(LEFT(target.reconstructed_ts, 350), LEFT(target.raw_ast_code, 350)) AS excerpt,
         (target.embedding <=> source.embedding) AS distance
        FROM code_modules_v2 target
@@ -335,6 +338,9 @@ export class PostgresRepoV2 {
       layer: r.layer as RagContextSnippet['layer'],
       excerpt: String(r.excerpt ?? ''),
       distance: Number(r.distance ?? 1),
+      astExports: (r.ast_exports as string[]) ?? [],
+      usesMssql: Boolean(r.uses_mssql),
+      storedProcedures: (r.stored_procedures as string[]) ?? [],
     }));
   }
 

@@ -181,6 +181,9 @@ export interface RagContextSnippet {
   layer: AppLayer;
   excerpt: string;
   distance: number;
+  astExports?: string[];
+  usesMssql?: boolean;
+  storedProcedures?: string[];
 }
 
 export interface RuntimeLockRecord {

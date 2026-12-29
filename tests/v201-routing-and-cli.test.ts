@@ -368,7 +368,9 @@ describe('runWorker enrutamiento hibrido determinista v2.0.1', () => {
         },
         repo: {
           getModuleById: async () => mod,
-          findSimilarModules: async () => [],
+          findSimilarModules: async () => {
+            throw new Error('v2.0.4: reconstructHeavyTypeScript no debe consultar vecinos RAG');
+          },
           recordLlmExecution: async () => undefined,
           saveNightlyReconstruction: async (...args) => {
             saveNightlyArgs = args;

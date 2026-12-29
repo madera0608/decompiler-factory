@@ -6,7 +6,7 @@ import {
   stripCodeFences,
   type OllamaTransportRequest,
 } from '../src/infrastructure/ollama/OllamaClient.ts';
-import { ARCHITECT_DOCS_SCHEMA } from '../src/config/models.ts';
+import { ARCHITECT_DOCS_SCHEMA, FIXED_SYSTEM_PROMPTS } from '../src/config/models.ts';
 import type { DeterministicAstFacts } from '../src/domain/types.ts';
 
 function sampleAstFacts(overrides?: Partial<DeterministicAstFacts>): DeterministicAstFacts {
@@ -517,5 +517,127 @@ describe('OllamaClient payloads (Ollama 0.40.26)', () => {
     assert.ok(promptText.includes('reason'));
     assert.ok(promptText.includes('nunca vacio'));
     assert.ok(promptText.includes('usp_ProcessPayment'));
+  });
+
+  it('v2.0.4: system prompts fijos no contienen literales especificos pq, zp ni f.d_()', () => {
+    const allPrompts = Object.values(FIXED_SYSTEM_PROMPTS).join('\n');
+    for (const specific of ['pq', 'zp', 'f.d_()']) {
+      const regex =
+        specific === 'f.d_()'
+          ? /f\.d_\(\)/
+          : new RegExp(`\\b${specific}\\b`);
+      assert.equal(
+        regex.test(allPrompts),
+        false,
+        `FIXED_SYSTEM_PROMPTS no debe contener el literal especifico "${specific}"`
+      );
+    }
+  });
+
+  it('v2.0.4: reconstructFast y reconstructHeavy aislan RAG (no incluyen codigo de otros chunks)', async () => {
+    const captured: OllamaTransportRequest[] = [];
+    const client = new OllamaClient({
+      transport: async (req) => {
+        captured.push(req);
+        return {
+          response: 'export async function ok() { return 1; }',
+          done_reason: 'stop',
+        };
+      },
+    });
+
+    const poisonNeighbor = [
+      {
+        id: 'neighbor-1',
+        chunkName: 'route::entry_42410::x',
+        filePath: 'route.js',
+        layer: 'backend_nextjs' as const,
+        excerpt: 'SECRET_NEIGHBOR_HANDLER_CODE_DO_NOT_LEAK',
+        distance: 0.1,
+        astExports: ['POST'],
+        usesMssql: false,
+        storedProcedures: [],
+      },
+    ];
+
+    await client.reconstructFastTypeScript({
+      filePath: 'route.js',
+      chunkName: 'route::mod_29465',
+      layer: 'backend_nextjs',
+      code: 'export async function helper() { return 1; }',
+      astFacts: sampleAstFacts(),
+      ragContext: poisonNeighbor,
+    });
+
+    await client.reconstructHeavyTypeScript({
+      filePath: 'route.js',
+      chunkName: 'route::mod_29465',
+      layer: 'backend_nextjs',
+      code: 'export async function helper() { return 1; }',
+      astFacts: sampleAstFacts(),
+      ragContext: poisonNeighbor,
+    });
+
+    assert.equal(captured.length, 2);
+    for (const req of captured) {
+      const prompt = String(req.payload.prompt);
+      assert.equal(prompt.includes('SECRET_NEIGHBOR_HANDLER_CODE_DO_NOT_LEAK'), false);
+      assert.equal(prompt.includes('entry_42410::x'), false);
+    }
+  });
+
+  it('v2.0.4: granite4:tiny-h recorta reconstructedTs largo y usa resumen compacto de vecinos RAG', async () => {
+    const captured: OllamaTransportRequest[] = [];
+    const client = new OllamaClient({
+      defaultNumCtx: 2048,
+      transport: async (req) => {
+        captured.push(req);
+        return {
+          response: JSON.stringify({
+            purpose: 'ok',
+            businessRules: [],
+            inputs: [],
+            outputs: [],
+            dependencies: [],
+            safeEditPoints: [],
+            risks: [],
+          }),
+          done_reason: 'stop',
+        };
+      },
+    });
+
+    const hugeTs = `export async function huge() {\n${'  const row = await db.query();\n'.repeat(120)}\n}`;
+    await client.analyzeAndDocumentArchitect({
+      filePath: 'route.js',
+      chunkName: 'route::entry_42410::x',
+      layer: 'backend_nextjs',
+      code: 'export async function x(req) { return req.json(); }',
+      reconstructedTs: hugeTs,
+      astFacts: sampleAstFacts(),
+      ragContext: [
+        {
+          id: 'n-29465',
+          chunkName: 'route::mod_29465',
+          filePath: 'route.js',
+          layer: 'backend_nextjs',
+          excerpt: 'NEIGHBOR_RAW_BODY_MUST_NOT_APPEAR',
+          distance: 0.2,
+          astExports: ['pq', 'zp'],
+          usesMssql: true,
+          storedProcedures: ['usp_ach_consent_log_create', 'usp_ach_debit_info_tmp_create'],
+        },
+      ],
+    });
+
+    const req = captured[0]!;
+    const options = req.payload.options as Record<string, unknown>;
+    const prompt = String(req.payload.prompt);
+    assert.ok(Number(options.num_predict) >= 700, `num_predict debe ser >= 700, fue ${String(options.num_predict)}`);
+    assert.ok(prompt.includes('route::mod_29465'));
+    assert.ok(prompt.includes('usp_ach_consent_log_create'));
+    assert.ok(prompt.includes('usesMssql=true'));
+    assert.equal(prompt.includes('NEIGHBOR_RAW_BODY_MUST_NOT_APPEAR'), false);
+    assert.equal(prompt.includes(hugeTs), false);
   });
 });

@@ -452,6 +452,8 @@ describe('AstParserService + AstMetadataExtractor', () => {
     assert.equal(mod29465.astSqlArtifacts.usesMssql, true);
     assert.ok(mod29465.astSqlArtifacts.storedProcedures.includes('usp_ach_consent_log_create'));
     assert.ok(mod29465.astSqlArtifacts.storedProcedures.includes('usp_ach_debit_info_tmp_create'));
+    assert.ok(mod29465.astExports.includes('pq'), 'ast_exports debe capturar alias Webpack pq');
+    assert.ok(mod29465.astExports.includes('zp'), 'ast_exports debe capturar alias Webpack zp');
     assert.ok(mod29465.astMetadata.headerContext.includes('22161 => "mssql"'));
     assert.ok(mod29465.astMetadata.headerContext.includes('41222 => "zod"'));
   });

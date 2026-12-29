@@ -189,15 +189,22 @@ function formatVerifiedAstContext(facts: DeterministicAstFacts): string {
   return lines.join('\n');
 }
 
-function formatCompactRagContext(snippets: RagContextSnippet[] | undefined): string {
+function formatArchitectRagSummary(snippets: RagContextSnippet[] | undefined): string {
   if (!snippets || snippets.length === 0) return '';
   return snippets
     .slice(0, 2)
-    .map(
-      (s, idx) =>
-        `[${idx + 1}] ${s.filePath} :: ${s.chunkName}\n${s.excerpt.slice(0, 350)}`
-    )
-    .join('\n---\n');
+    .map((s) => {
+      const parts = [
+        s.chunkName,
+        s.astExports && s.astExports.length > 0 ? `exports=[${s.astExports.join(',')}]` : '',
+        s.usesMssql !== undefined ? `usesMssql=${s.usesMssql}` : '',
+        s.storedProcedures && s.storedProcedures.length > 0
+          ? `storedProcedures=[${s.storedProcedures.join(',')}]`
+          : '',
+      ].filter(Boolean);
+      return `- ${parts.join(' | ')}`;
+    })
+    .join('\n');
 }
 
 function tryParseJson<T>(raw: string): { parsed: T | null; parseError: string | null } {
@@ -419,16 +426,15 @@ export class OllamaClient {
   }
 
   /**
-   * Reconstruccion rapida directa (`raw_code`, sin JSON) en CPU/RAM con `qwen2.5-coder:1.5b`.
-   * Reemplaza al paso JSON duplicado en `q.extract.fast` para generar `reconstructed_ts` real.
+   * Reconstruccion rapida directa (`raw_code`, sin JSON ni RAG de codigo vecino) en CPU/RAM con `qwen2.5-coder:1.5b`.
    */
   async reconstructFastTypeScript(input: ChunkPromptInput): Promise<RawCodeLlmOutput> {
     const profile = MODEL_PROFILES.fastExtract;
     const prompt = [
       `Archivo: ${input.filePath} | Fragmento: ${input.chunkName} | Capa: ${input.layer}`,
-      'Hechos AST verificados (preservar todos):',
+      'Hechos AST verificados (preservar todos, incluidos exports reales):',
       formatVerifiedAstContext(input.astFacts),
-      'Codigo JS compilado a reconstruir a TypeScript:',
+      'Codigo JS compilado a reconstruir a TypeScript (no inventar stubs ni funciones externas):',
       input.code,
     ].join('\n\n');
 
@@ -517,41 +523,57 @@ export class OllamaClient {
     input: ChunkPromptInput
   ): Promise<StructuredLlmOutput<ArchitectDocsResult>> {
     const profile = MODEL_PROFILES.architect;
-    const rag = formatCompactRagContext(input.ragContext);
+    // Resumen determinista de vecinos (sin volcar codigo fuente de otros chunks)
+    const ragSummary = formatArchitectRagSummary(input.ragContext);
     const sections = [
       `Archivo: ${input.filePath} | Fragmento: ${input.chunkName} | Capa: ${input.layer}`,
       'Hechos AST verificados:',
       formatVerifiedAstContext(input.astFacts),
     ];
-    if (rag) {
-      sections.push('Contexto relacionado:', rag);
+    if (ragSummary) {
+      sections.push('Vecinos relacionados (resumen AST):', ragSummary);
     }
 
+    // Presupuesto v2.0.4: mantener prompt_eval_count <= ~1,150 tokens (margen num_predict >= 700 en num_ctx=2048).
+    const maxPromptTokens = Math.min(1150, Math.max(512, this.defaultNumCtx - 700 - 64));
+    const maxSupportChars = 1600;
     const basePromptPrefix = `${FIXED_SYSTEM_PROMPTS.architect}\n${sections.join('\n\n')}`;
     const reconstructedClean = input.reconstructedTs?.trim() ?? '';
+
     if (reconstructedClean.length > 0) {
+      const cappedTs =
+        reconstructedClean.length > maxSupportChars
+          ? reconstructedClean.slice(0, maxSupportChars)
+          : reconstructedClean;
       const bothTokens = estimateTokens(
-        `${basePromptPrefix}\nCodigo origen:\n${input.code}\nTypeScript reconstruido:\n${reconstructedClean}`
+        `${basePromptPrefix}\nCodigo origen:\n${input.code}\nTypeScript reconstruido:\n${cappedTs}`
       );
-      if (bothTokens <= this.defaultNumCtx - 564) {
+      if (bothTokens <= maxPromptTokens) {
         sections.push('Codigo origen:', input.code);
-        sections.push('TypeScript reconstruido (apoyo; contrastar con hechos AST):', reconstructedClean);
+        sections.push('TypeScript reconstruido (apoyo; contrastar con hechos AST):', cappedTs);
       } else {
         const remainingChars = Math.max(
           0,
-          Math.floor((this.defaultNumCtx - 564 - estimateTokens(basePromptPrefix)) * 3.5) - 64
+          Math.floor((maxPromptTokens - estimateTokens(basePromptPrefix)) * 3.5) - 64
         );
-        if (remainingChars >= 200) {
-          sections.push(
-            'TypeScript reconstruido (apoyo; contrastar con hechos AST):',
-            reconstructedClean.slice(0, remainingChars)
-          );
-        } else {
+        const rawFits = estimateTokens(`${basePromptPrefix}\nCodigo:\n${input.code}`) <= maxPromptTokens;
+        if (rawFits) {
           sections.push('Codigo:', input.code);
+        } else if (remainingChars >= 200) {
+          sections.push('Codigo origen (resumen de presupuesto):', input.code.slice(0, remainingChars));
+        } else {
+          sections.push('Codigo:', input.code.slice(0, Math.max(200, maxSupportChars)));
         }
       }
     } else {
-      sections.push('Codigo:', input.code);
+      const rawBudgetChars = Math.max(
+        200,
+        Math.floor((maxPromptTokens - estimateTokens(basePromptPrefix)) * 3.5) - 64
+      );
+      sections.push(
+        'Codigo:',
+        input.code.length > rawBudgetChars ? input.code.slice(0, rawBudgetChars) : input.code
+      );
     }
 
     sections.push('Documenta este modulo en espanol de forma ultra concisa.');
@@ -559,7 +581,7 @@ export class OllamaClient {
     const estimatedPromptTokens = estimateTokens(
       `${FIXED_SYSTEM_PROMPTS.architect}\n${prompt}`
     );
-    const dynamicPredict = clamp(this.defaultNumCtx - estimatedPromptTokens - 64, 500, 950);
+    const dynamicPredict = clamp(this.defaultNumCtx - estimatedPromptTokens - 64, 700, 950);
 
     const payload: Record<string, unknown> = {
       model: this.models.architect,
@@ -598,16 +620,15 @@ export class OllamaClient {
     input: ChunkPromptInput
   ): Promise<NightlyReconstructionOutput> {
     const profile = MODEL_PROFILES.nightly;
-    const rag = formatCompactRagContext(input.ragContext);
+    // v2.0.4: Aislamiento RAG en reconstruccion de codigo — NO inyectar raw_ast_code ni reconstructed_ts
+    // de otros chunks para evitar contaminacion cruzada (ej. entry_42410::x mezclado dentro de mod_29465).
     const sections = [
       `Archivo: ${input.filePath} | Fragmento: ${input.chunkName} | Capa: ${input.layer}`,
-      'Hechos AST verificados (preservar todos):',
+      'Hechos AST verificados (preservar todos, incluidos exports reales):',
       formatVerifiedAstContext(input.astFacts),
+      'Codigo JS compilado a reconstruir a TypeScript/TSX (no inventar funciones ni datos ficticios):',
+      input.code,
     ];
-    if (rag) {
-      sections.push('Contexto relacionado:', rag);
-    }
-    sections.push('Codigo JS compilado a reconstruir a TypeScript/TSX:', input.code);
     const prompt = sections.join('\n\n');
 
     const estimatedPromptTokens = estimateTokens(

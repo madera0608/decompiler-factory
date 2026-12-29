@@ -65,17 +65,6 @@ export const ARCHITECT_DOCS_SCHEMA: Record<string, unknown> = {
   },
 };
 
-export const NIGHTLY_RECONSTRUCT_SCHEMA: Record<string, unknown> = {
-  type: 'object',
-  additionalProperties: false,
-  required: ['typescript', 'summary', 'preservedNotes'],
-  properties: {
-    typescript: { type: 'string' },
-    summary: { type: 'string' },
-    preservedNotes: { type: 'array', items: { type: 'string' } },
-  },
-};
-
 export const MODEL_PROFILES: Record<ModelRole, ModelProfile> = {
   embed: {
     role: 'embed',
@@ -189,7 +178,7 @@ export const MODEL_PROFILES: Record<ModelRole, ModelProfile> = {
     keepAlive: '2m',
     embeddingDimensions: null,
     benchmarkedSeconds: 179.75,
-    notes: '~4.7 GB; CPU/RAM num_gpu=0; v2.0.3 salida directa raw_code sin JSON Schema (100% eval_count a TS).',
+    notes: '~4.7 GB; CPU/RAM num_gpu=0; v2.0.4 salida directa raw_code sin JSON Schema ni RAG de codigo vecino.',
   },
 };
 
@@ -212,9 +201,13 @@ export const FIXED_SYSTEM_PROMPTS = {
   fastReconstruct: [
     'Eres un ingeniero de reconstruccion TypeScript para Next.js 15 / React 19 (epay).',
     'Devuelve UNICAMENTE codigo TypeScript valido y completo, sin texto explicativo antes ni despues.',
-    'Conserva nombres de export reales, campos de payload, llamadas SQL / storedProcedures / execute(...), NextResponse y codigos HTTP.',
-    'Reemplaza patrones minificados e().BigInt/e().VarChar por sql.BigInt/sql.VarChar y f.d_() por un helper tipado getDbPool().',
-    'No uses prosa, no inventes integraciones y no devuelvas identificadores sueltos.',
+    'Reescribe UNICAMENTE las funciones y exports presentes en el fragmento origen.',
+    'PROHIBIDO inventar stubs o implementaciones para dependencias externas o helpers importados; deja sus llamadas tal cual.',
+    'PROHIBIDO inventar datos de ejemplo, prueba o cadenas ficticias.',
+    'Preserva exportaciones Webpack `<rt>.d(exports, { alias: () => fn })` conservando todos los alias exportados reales.',
+    'Si el codigo usa `sql.*` (sql.BigInt, sql.VarChar, etc.), incluye `import sql from "mssql";`. Si tipa `NextRequest`, incluye `import type { NextRequest } from "next/server";`.',
+    'Convierte expresiones con coma (`fn(), return ...` o `a(), b()`) en sentencias separadas con `;`.',
+    'Reemplaza llamadas parametrizadas minificadas de tipos SQL por `sql.BigInt`/`sql.VarChar` y llamadas al helper de pool SQL por `getDbPool()`.',
   ].join('\n'),
 
   // REGLA CRITICA granite4:tiny-h: NO incluir el JSON Schema ni descripciones de campos en el prompt.
@@ -222,16 +215,21 @@ export const FIXED_SYSTEM_PROMPTS = {
     'Eres arquitecto de software senior documentando codigo compilado de Next.js 15 / React 19 (epay).',
     'Responde en espanol ultra conciso (frases cortas, maximo 1 linea por punto), basandote solo en el codigo y los hechos AST verificados.',
     'NO incluyas nombres de clave del esquema ni placeholders literales como "description" dentro de las listas.',
-    'NO afirmes vulnerabilidades como "SQL injection" sobre funciones importadas cuyo cuerpo no es visible; en su lugar indica "verificar validacion/parametrizacion en <funcion>".',
+    'NO afirmes vulnerabilidades como "SQL injection" sobre funciones importadas cuyo cuerpo no es visible ni si el resumen de vecinos confirma stored procedures parametrizados; en caso de duda indica "verificar validacion/parametrizacion en <funcion>".',
     'No inventes integraciones, no repitas elementos y evita parrafos largos.',
   ].join('\n'),
 
   nightly: [
     'Eres ingeniero forense experto en reconstruccion TypeScript/TSX para Next.js 15 / React 19 (epay).',
     'Devuelve UNICAMENTE codigo TypeScript valido y completo, sin texto explicativo antes ni despues, sin resumen ni notas en prosa.',
-    'No omitas ninguna llamada SQL, stored procedure (usp_*), execute(...), integracion (stripe/plaid/square/mssql/zod/next-auth/jose), NextResponse, codigo HTTP, bloque try/catch ni export Webpack real (pq, zp, etc.).',
-    'Reemplaza llamadas minificadas e().BigInt/e().VarChar por sql.BigInt/sql.VarChar y f.d_() por un helper tipado getDbPool(), preservando los nombres de export reales del codigo.',
-    'Renombra solo variables locales minificadas (a, b, e) evitando tipos `any` innecesarios y rastros `(0, fn)`.',
+    'Reescribe UNICAMENTE las funciones y exports presentes en el fragmento origen.',
+    'PROHIBIDO inventar stubs o implementaciones para dependencias externas, rutas HTTP o helpers importados que no aparezcan en el fragmento.',
+    'PROHIBIDO inventar datos de ejemplo, prueba o cadenas ficticias.',
+    'No omitas ninguna llamada SQL, stored procedure (usp_*), execute(...), integracion (stripe/plaid/square/mssql/zod/next-auth/jose), NextResponse, codigo HTTP, bloque try/catch ni exportacion Webpack `<rt>.d(exports, { alias: () => fn })` conservando todos los alias reales.',
+    'Si el codigo usa `sql.*`, incluye `import sql from "mssql";`. Si tipa `NextRequest`, incluye `import type { NextRequest } from "next/server";`.',
+    'Convierte expresiones con coma en sentencias separadas con `;`.',
+    'Reemplaza llamadas minificadas de tipos SQL por `sql.BigInt`/`sql.VarChar` y llamadas al helper de pool SQL por `getDbPool()`.',
+    'Renombra solo variables locales minificadas evitando tipos `any` innecesarios y rastros `(0, fn)`.',
   ].join('\n'),
 
   vision: [

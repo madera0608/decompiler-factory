@@ -1,4 +1,4 @@
-# decompiler-factory v2.0.3
+# decompiler-factory v2.0.4
 
 Pipeline local de ingeniería inversa AST + RAG + Ollama `0.40.26` multi-modelo para la aplicación **epay** (Next.js `^15.5.12` + React `^19.1.0` compilado en modo standalone, **sin source maps `.map`**).
 
@@ -54,7 +54,7 @@ Capas unificadas (`layer`): `'backend_nextjs' | 'frontend_react' | 'shared'`.
 | `qwen3:0.6b` | Triage (`q.triage`) | GPU 940M | `gpu-slot` | `/api/generate` | `18.90 s` | ~523 MB, `"think": false` en **raíz**, `"format": "json"` |
 | `qwen2.5-coder:1.5b` | Reconstrucción rápida (`q.extract.fast`) | CPU/RAM | `cpu-slot` | `/api/generate` | `45.24 s` | `num_gpu: 0`, `num_thread: 4`, `raw_code` (sin `format`), `temperature: 0` |
 | `qwen3.5:2b-q4_K_M` | Visión/OCR ES (`q.vision.ocr`, en espera) | CPU/RAM | `cpu-slot` | `/api/generate` | `26.79 s` OCR (`47.22 s` texto) | `num_gpu: 0`, `"think": false` en **raíz**, `num_predict: 250` |
-| `granite4:tiny-h` | Arquitecto/Docs (`q.docs.architect`) | CPU/RAM | `cpu-slot` | `/api/generate` | `78.75 s` | `num_gpu: 0`, schema **solo** en `format` (`maxItems`), `num_predict` dinámico `[500..950]` |
+| `granite4:tiny-h` | Arquitecto/Docs (`q.docs.architect`) | CPU/RAM | `cpu-slot` | `/api/generate` | `78.75 s` | `num_gpu: 0`, schema **solo** en `format` (`maxItems`), `num_predict` dinámico `[700..950]` |
 | `qwen2.5-coder:7b` | Reconstrucción nocturna (`q.reconstruct.nightly`) | CPU/RAM | `cpu-slot` | `/api/generate` | `179.75 s` | `num_gpu: 0`, `raw_code` (sin `format`), `num_predict` dinámico, 1 reintento `3072/1200` si indivisible |
 
 Modelos retirados: `nomic-embed-text`, `qwen2:7b`, `qwen2:1.5b`, `qwen2:0.5b`, `qwen2.5-coder:3b`, `llama3.2:1b`, `moondream:latest`, `ornith-1.5:9b`, `granite4.2:3b`, `qwen3.5:4b`.
@@ -131,4 +131,5 @@ Todas las colas son durables, consumen con `prefetch(1)` y aplican hasta `QUEUE_
 - [docs/versions/v2.0.1.md](docs/versions/v2.0.1.md) — Histórico inmutable v2.0.1 (desempaquetador Webpack server, enrutamiento híbrido AST y operación CLI)
 - [docs/versions/v2.0.2.md](docs/versions/v2.0.2.md) — Histórico inmutable v2.0.2 (filtro runtime Nivel 2, propagación HTTP al handler y `headerContext` por chunk)
 - [docs/versions/v2.0.3.md](docs/versions/v2.0.3.md) — Histórico inmutable v2.0.3 (reconstrucción TS directa `raw_code`, validador AST sustantivo, triage AST-first y encadenado `nightly` → `granite4:tiny-h`)
+- [docs/versions/v2.0.4.md](docs/versions/v2.0.4.md) — Histórico inmutable v2.0.4 (aislamiento RAG anti-alucinación, preservación de exports Webpack e higiene de prompts/validador)
 - [docs/sync/LATEST_HANDOFF.md](docs/sync/LATEST_HANDOFF.md) — Reporte mutable de sincronización Gemini ↔ Antigravity

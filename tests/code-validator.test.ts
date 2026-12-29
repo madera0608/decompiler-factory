@@ -217,6 +217,8 @@ describe('CodeValidatorService', () => {
       }
     `;
     const facts = sqlAstFacts();
+    facts.astExports = ['pq', 'zp'];
+    facts.astHttpMethods = [];
     facts.astSqlArtifacts.storedProcedures = [
       'usp_ach_consent_log_create',
       'usp_ach_debit_info_tmp_create',
@@ -261,5 +263,117 @@ describe('CodeValidatorService', () => {
     assert.ok(units[0]!.code.includes('export async function pq()'));
     assert.ok(units[0]!.code.includes('Fallback a raw_ast_code'));
     assert.ok(units[0]!.documentationMd?.includes('Documentacion real de granite4.'));
+  });
+
+  it('v2.0.4: rechaza salida que pierde exports reales (pq, zp)', () => {
+    const rawCode = `
+      const sql = require('mssql');
+      c.d(b, { pq: () => g, zp: () => h });
+      async function g() { return sql.request().execute('usp_ach_consent_log_create'); }
+      async function h() { return sql.request().execute('usp_ach_debit_info_tmp_create'); }
+    `;
+    const reconstructedMissingExports = `
+      import sql from 'mssql';
+      export async function x() {
+        await sql.request().execute('usp_ach_consent_log_create');
+        return sql.request().execute('usp_ach_debit_info_tmp_create');
+      }
+      export { x };
+    `;
+    const facts = sqlAstFacts();
+    facts.astExports = ['pq', 'zp'];
+    facts.astHttpMethods = [];
+    facts.astSqlArtifacts.storedProcedures = [
+      'usp_ach_consent_log_create',
+      'usp_ach_debit_info_tmp_create',
+    ];
+    facts.astLiterals.npmPackages = ['mssql'];
+    facts.astLiterals.httpStatuses = [];
+
+    const report = validator.validateReconstruction({
+      rawAstCode: rawCode,
+      reconstructedTs: reconstructedMissingExports,
+      isReact: false,
+      astFacts: facts,
+      telemetry: okTelemetry({ modelName: 'qwen2.5-coder:7b', taskType: 'reconstruct_nightly' }),
+    });
+    assert.equal(report.isValid, false);
+    assert.ok(report.missingArtifacts.some((m) => m.includes('pq')));
+    assert.ok(report.missingArtifacts.some((m) => m.includes('zp')));
+  });
+
+  it('v2.0.4: rechaza placeholders inventados ausentes del origen', () => {
+    const rawCode = `
+      import sql from 'mssql';
+      export async function pq(accountId) {
+        return sql.request().input('accountId', accountId).execute('usp_InsertTransaction');
+      }
+    `;
+    const hallucinatedTs = `
+      import sql from 'mssql';
+      export async function pq() {
+        const accountId = 'some_account_id';
+        const bank = 'Some Bank';
+        const routing = '123456789';
+        return sql.request().input('accountId', accountId).input('bank', bank).input('routing', routing).execute('usp_InsertTransaction');
+      }
+    `;
+    const report = validator.validateReconstruction({
+      rawAstCode: rawCode,
+      reconstructedTs: hallucinatedTs,
+      isReact: false,
+      telemetry: okTelemetry({ modelName: 'qwen2.5-coder:7b', taskType: 'reconstruct_nightly' }),
+    });
+    assert.equal(report.isValid, false);
+    assert.ok(report.llmErrors.some((e) => e.includes('some_account_id')));
+    assert.ok(report.llmErrors.some((e) => e.includes('some bank')));
+    assert.ok(report.llmErrors.some((e) => e.includes('123456789')));
+  });
+
+  it('v2.0.4: detecta uso de sql.* sin import sql from "mssql" en warnings', () => {
+    const rawCode = `
+      export async function pq(id) {
+        return pool.request().input('id', sql.BigInt, id).execute('usp_InsertTransaction');
+      }
+    `;
+    const missingImportTs = `
+      export async function pq(id: string) {
+        return getDbPool().request().input('id', sql.BigInt, id).execute('usp_InsertTransaction');
+      }
+    `;
+    const warnings = validator.checkRequiredImports(missingImportTs, false);
+    assert.ok(warnings.some((w) => w.includes('sql.*') && w.includes('mssql')));
+
+    const report = validator.validateReconstruction({
+      rawAstCode: rawCode,
+      reconstructedTs: missingImportTs,
+      isReact: false,
+      telemetry: okTelemetry({ modelName: 'qwen2.5-coder:7b', taskType: 'reconstruct_nightly' }),
+    });
+    assert.ok(report.warnings.some((w) => w.includes('mssql')));
+  });
+
+  it('v2.0.4: rechaza funcion extra inventada no presente en el origen', () => {
+    const rawCode = `
+      import sql from 'mssql';
+      async function g(id) { return sql.request().execute('usp_InsertTransaction'); }
+      async function h(id) { return sql.request().execute('usp_InsertTransaction'); }
+      export { g as pq, h as zp };
+    `;
+    const withInventedFn = `
+      import sql from 'mssql';
+      async function g(id: string) { return sql.request().execute('usp_InsertTransaction'); }
+      async function h(id: string) { return sql.request().execute('usp_InsertTransaction'); }
+      async function x(req: unknown) { return req; }
+      export { g as pq, h as zp, x };
+    `;
+    const report = validator.validateReconstruction({
+      rawAstCode: rawCode,
+      reconstructedTs: withInventedFn,
+      isReact: false,
+      telemetry: okTelemetry({ modelName: 'qwen2.5-coder:7b', taskType: 'reconstruct_nightly' }),
+    });
+    assert.equal(report.isValid, false);
+    assert.ok(report.llmErrors.some((e) => e.includes('Funciones extra inventadas')));
   });
 });

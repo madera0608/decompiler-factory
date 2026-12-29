@@ -133,6 +133,7 @@ async function main(): Promise<void> {
     let validCount = 0;
     let invalidCount = 0;
     let incompleteCount = 0;
+    const manifestUnits: Array<Record<string, unknown>> = [];
 
     for (const unit of units) {
       if (!unit.isComplete) incompleteCount += 1;
@@ -143,8 +144,10 @@ async function main(): Promise<void> {
       const targetDir = path.join(baseOut, unit.layer, path.dirname(unit.filePath));
       await fs.mkdir(targetDir, { recursive: true });
       const ext = unit.layer === 'frontend_react' ? '.tsx' : '.ts';
+      const outFilePath = path.join(targetDir, `${safeUnit}${ext}`);
+      const relOutFile = path.relative(baseOut, outFilePath).replace(/\\/g, '/');
       const header = [
-        `// Ensamblado determinista v2.0.3 | proyecto=${projectName} | origen=${unit.filePath}`,
+        `// Ensamblado determinista v2.0.4 | proyecto=${projectName} | origen=${unit.filePath}`,
         `// Unidad=${unit.unitName} | partes=${unit.partsReceived}/${unit.partsExpected ?? unit.partsReceived} | fuente=${unit.sourceKind}`,
         unit.syntaxErrors.length > 0
           ? `// ADVERTENCIA sintaxis Babel: ${unit.syntaxErrors.join(' | ')}`
@@ -152,10 +155,17 @@ async function main(): Promise<void> {
         '',
       ].join('\n');
 
-      await fs.writeFile(path.join(targetDir, `${safeUnit}${ext}`), `${header}${unit.code}\n`, 'utf-8');
+      await fs.writeFile(outFilePath, `${header}${unit.code}\n`, 'utf-8');
       if (unit.documentationMd) {
         await fs.writeFile(path.join(targetDir, `${safeUnit}.md`), `${unit.documentationMd}\n`, 'utf-8');
       }
+
+      console.log(
+        `[Assemble v2.0.4] ${relOutFile} (${unit.unitName}) -> sourceKind=${unit.sourceKind} valid=${unit.syntaxErrors.length === 0}`
+      );
+
+      const { code: _code, documentationMd: _doc, ...meta } = unit;
+      manifestUnits.push({ ...meta, outputFile: relOutFile });
     }
 
     const manifest = {
@@ -165,7 +175,7 @@ async function main(): Promise<void> {
       validUnits: validCount,
       invalidUnits: invalidCount,
       incompleteUnits: incompleteCount,
-      units: units.map(({ code: _code, documentationMd: _doc, ...meta }) => meta),
+      units: manifestUnits,
     };
     await fs.writeFile(
       path.join(baseOut, 'assembly_manifest.json'),
@@ -174,7 +184,7 @@ async function main(): Promise<void> {
     );
 
     console.log(
-      `[Assemble v2] Unidades=${units.length} | validas=${validCount} | con_errores=${invalidCount} | incompletas=${incompleteCount} -> ${baseOut}`
+      `[Assemble v2.0.4] Unidades=${units.length} | validas=${validCount} | con_errores=${invalidCount} | incompletas=${incompleteCount} -> ${baseOut}`
     );
   } finally {
     await repo.close();

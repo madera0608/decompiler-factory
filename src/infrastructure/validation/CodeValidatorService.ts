@@ -46,6 +46,135 @@ const CORE_PACKAGES = [
   'jose',
 ] as const;
 
+const RUNTIME_INTERNAL_EXPORTS = new Set([
+  'handler',
+  'routeModule',
+  'patchFetch',
+  'serverHooks',
+  'workAsyncStorage',
+  'workUnitAsyncStorage',
+  'default',
+]);
+
+const HALLUCINATED_PLACEHOLDERS = [
+  'some_account_id',
+  'some bank',
+  '1234567890123456',
+  '123456789',
+  'example.com',
+  'your_api_key',
+  'dummy_',
+  'placeholder',
+] as const;
+
+const ALLOWED_HELPER_FUNCTIONS = new Set(['getDbPool', 'getSqlPool']);
+
+function extractDeclaredFunctionNames(code: string, isReact: boolean): Set<string> {
+  const names = new Set<string>();
+  let ast: ReturnType<typeof babelParser.parse>;
+  try {
+    ast = babelParser.parse(code, {
+      sourceType: 'unambiguous',
+      plugins: isReact ? ['typescript', 'jsx'] : ['typescript'],
+    });
+  } catch {
+    return names;
+  }
+
+  traverse(ast, {
+    FunctionDeclaration(nodePath) {
+      const name = nodePath.node.id?.name;
+      if (name && name !== '__df_partial__' && !ALLOWED_HELPER_FUNCTIONS.has(name)) {
+        names.add(name);
+      }
+    },
+    VariableDeclarator(nodePath) {
+      const init = nodePath.node.init;
+      if (
+        init &&
+        (init.type === 'ArrowFunctionExpression' || init.type === 'FunctionExpression') &&
+        nodePath.node.id.type === 'Identifier' &&
+        (nodePath.parentPath.parentPath?.isProgram() ||
+          nodePath.parentPath.parentPath?.isExportNamedDeclaration())
+      ) {
+        const name = nodePath.node.id.name;
+        if (!ALLOWED_HELPER_FUNCTIONS.has(name)) {
+          names.add(name);
+        }
+      }
+    },
+  });
+
+  return names;
+}
+
+function extractExportedOrDeclaredNames(code: string, isReact: boolean): Set<string> {
+  const names = new Set<string>();
+  let ast: ReturnType<typeof babelParser.parse>;
+  try {
+    ast = babelParser.parse(code, {
+      sourceType: 'unambiguous',
+      plugins: isReact ? ['typescript', 'jsx'] : ['typescript'],
+    });
+  } catch {
+    return names;
+  }
+
+  traverse(ast, {
+    ExportNamedDeclaration(nodePath) {
+      const decl = nodePath.node.declaration;
+      if (decl) {
+        if ((decl.type === 'FunctionDeclaration' || decl.type === 'ClassDeclaration') && decl.id) {
+          names.add(decl.id.name);
+        } else if (decl.type === 'VariableDeclaration') {
+          for (const d of decl.declarations) {
+            if (d.id.type === 'Identifier') names.add(d.id.name);
+          }
+        }
+      }
+      for (const spec of nodePath.node.specifiers) {
+        if (spec.type === 'ExportSpecifier') {
+          const exported =
+            spec.exported.type === 'Identifier' ? spec.exported.name : spec.exported.value;
+          names.add(exported);
+        }
+      }
+    },
+    FunctionDeclaration(nodePath) {
+      if (nodePath.parentPath.isProgram() && nodePath.node.id) {
+        names.add(nodePath.node.id.name);
+      }
+    },
+    VariableDeclarator(nodePath) {
+      if (nodePath.parentPath.parentPath?.isProgram() && nodePath.node.id.type === 'Identifier') {
+        names.add(nodePath.node.id.name);
+      }
+    },
+    AssignmentExpression(nodePath) {
+      const left = nodePath.node.left;
+      if (left.type !== 'MemberExpression') return;
+      if (
+        left.object.type === 'Identifier' &&
+        left.object.name === 'exports' &&
+        left.property.type === 'Identifier'
+      ) {
+        names.add(left.property.name);
+      } else if (
+        left.object.type === 'MemberExpression' &&
+        left.object.object.type === 'Identifier' &&
+        left.object.object.name === 'module' &&
+        left.object.property.type === 'Identifier' &&
+        left.object.property.name === 'exports' &&
+        left.property.type === 'Identifier'
+      ) {
+        names.add(left.property.name);
+      }
+    },
+  });
+
+  return names;
+}
+
 function canonicalizeElement(value: unknown): { key: string; isTrivial: boolean } {
   if (typeof value === 'string') {
     const normalized = value.trim().toLowerCase().replace(/\s+/g, ' ');
@@ -91,24 +220,38 @@ export class CodeValidatorService {
     const missingArtifacts = this.checkPreservedArtifacts(
       params.rawAstCode,
       params.reconstructedTs,
-      params.astFacts
+      params.astFacts,
+      params.isReact
     );
     const minifiedTraces = this.detectMinifiedTraces(params.reconstructedTs);
+    const hallucinationErrors = this.detectHallucinatedPlaceholdersAndStubs(
+      params.rawAstCode,
+      params.reconstructedTs,
+      params.isReact
+    );
+    const importWarnings = this.checkRequiredImports(params.reconstructedTs, params.isReact);
 
     const llmValidation =
       params.telemetry !== undefined
         ? this.validateLlmResponse(params.telemetry, params.parsedJson)
         : { llmErrors: [], repeatedArrayPaths: [] };
 
+    const llmErrors = [...llmValidation.llmErrors, ...hallucinationErrors];
     const warnings: string[] = [];
     if (minifiedTraces.length > 0) {
       warnings.push(...minifiedTraces);
+    }
+    if (hallucinationErrors.length > 0) {
+      warnings.push(...hallucinationErrors);
+    }
+    if (importWarnings.length > 0) {
+      warnings.push(...importWarnings);
     }
 
     const isValid =
       syntaxErrors.length === 0 &&
       missingArtifacts.length === 0 &&
-      llmValidation.llmErrors.length === 0 &&
+      llmErrors.length === 0 &&
       llmValidation.repeatedArrayPaths.length === 0;
 
     return {
@@ -116,7 +259,7 @@ export class CodeValidatorService {
       syntaxErrors,
       missingArtifacts,
       minifiedTraces,
-      llmErrors: llmValidation.llmErrors,
+      llmErrors,
       repeatedArrayPaths: llmValidation.repeatedArrayPaths,
       warnings,
       ...(params.rawResponseHead !== undefined ? { rawResponseHead: params.rawResponseHead } : {}),
@@ -228,7 +371,8 @@ export class CodeValidatorService {
   checkPreservedArtifacts(
     rawCode: string,
     tsCode: string,
-    astFacts?: DeterministicAstFacts
+    astFacts?: DeterministicAstFacts,
+    isReact = false
   ): string[] {
     const missing: string[] = [];
 
@@ -243,6 +387,19 @@ export class CodeValidatorService {
 
     if (rawCode.includes('NextResponse') && !tsCode.includes('NextResponse')) {
       missing.push('Artefacto omitido: NextResponse');
+    }
+
+    // v2.0.4: Preservacion de exports reales (excluyendo runtime interno de Next.js)
+    const expectedExports = (astFacts?.astExports ?? []).filter(
+      (exp) => exp && !RUNTIME_INTERNAL_EXPORTS.has(exp)
+    );
+    if (expectedExports.length > 0) {
+      const presentNames = extractExportedOrDeclaredNames(tsCode, isReact);
+      for (const exp of expectedExports) {
+        if (!presentNames.has(exp)) {
+          missing.push(`Export real omitido: ${exp}`);
+        }
+      }
     }
 
     // Stored procedures deterministicos
@@ -280,6 +437,113 @@ export class CodeValidatorService {
     }
 
     return missing;
+  }
+
+  /**
+   * v2.0.4: Detecta datos ficticios / placeholders y funciones extra inventadas ausentes en el origen.
+   */
+  detectHallucinatedPlaceholdersAndStubs(
+    rawCode: string,
+    tsCode: string,
+    isReact = false
+  ): string[] {
+    const issues: string[] = [];
+    const rawLower = rawCode.toLowerCase();
+    const tsLower = tsCode.toLowerCase();
+
+    const foundPlaceholders: string[] = [];
+    for (const token of HALLUCINATED_PLACEHOLDERS) {
+      if (tsLower.includes(token) && !rawLower.includes(token)) {
+        // Evitar duplicar "123456789" cuando ya se reporto "1234567890123456"
+        if (
+          token === '123456789' &&
+          foundPlaceholders.includes('1234567890123456') &&
+          tsLower.replaceAll('1234567890123456', '').includes('123456789') === false
+        ) {
+          continue;
+        }
+        foundPlaceholders.push(token);
+      }
+    }
+    if (foundPlaceholders.length > 0) {
+      issues.push(
+        `Datos ficticios/placeholders inventados (ausentes en origen): ${foundPlaceholders.join(', ')}`
+      );
+    }
+
+    const rawFns = extractDeclaredFunctionNames(rawCode, isReact);
+    const tsFns = extractDeclaredFunctionNames(tsCode, isReact);
+    if (tsFns.size > rawFns.size) {
+      const extraCandidates = [...tsFns].filter((name) => !rawFns.has(name));
+      issues.push(
+        `Funciones extra inventadas respecto al origen (${tsFns.size} vs ${rawFns.size}): ${extraCandidates.join(', ')}`
+      );
+    }
+
+    return issues;
+  }
+
+  /**
+   * v2.0.4: Verifica imports requeridos (`sql` desde 'mssql' y `NextRequest` desde 'next/server').
+   * Se reportan como advertencias no bloqueantes (ver handoff).
+   */
+  checkRequiredImports(tsCode: string, isReact = false): string[] {
+    const warnings: string[] = [];
+    let ast: ReturnType<typeof babelParser.parse>;
+    try {
+      ast = babelParser.parse(tsCode, {
+        sourceType: 'unambiguous',
+        plugins: isReact ? ['typescript', 'jsx'] : ['typescript'],
+      });
+    } catch {
+      return warnings;
+    }
+
+    let hasSqlImport = false;
+    let hasNextRequestImport = false;
+    let usesSqlMember = false;
+    let usesNextRequestType = false;
+
+    traverse(ast, {
+      ImportDeclaration(nodePath) {
+        const src = nodePath.node.source.value;
+        if (src === 'mssql') {
+          for (const spec of nodePath.node.specifiers) {
+            if (spec.local.name === 'sql') hasSqlImport = true;
+          }
+        }
+        if (src === 'next/server') {
+          for (const spec of nodePath.node.specifiers) {
+            if (spec.local.name === 'NextRequest') hasNextRequestImport = true;
+          }
+        }
+      },
+      MemberExpression(nodePath) {
+        if (
+          nodePath.node.object.type === 'Identifier' &&
+          nodePath.node.object.name === 'sql'
+        ) {
+          usesSqlMember = true;
+        }
+      },
+      TSTypeReference(nodePath) {
+        if (
+          nodePath.node.typeName.type === 'Identifier' &&
+          nodePath.node.typeName.name === 'NextRequest'
+        ) {
+          usesNextRequestType = true;
+        }
+      },
+    });
+
+    if (usesSqlMember && !hasSqlImport) {
+      warnings.push('Uso de `sql.*` sin `import sql from "mssql"`');
+    }
+    if (usesNextRequestType && !hasNextRequestImport) {
+      warnings.push('Uso de tipo `NextRequest` sin import desde `"next/server"`');
+    }
+
+    return warnings;
   }
 
   /**
