@@ -30,6 +30,8 @@ import { CodeValidatorService } from '../infrastructure/validation/CodeValidator
 const VALID_MODES = new Set<WorkerMode>(['embed', 'triage', 'day', 'vision', 'nightly']);
 const CRITICAL_PACKAGES = new Set(['stripe', 'plaid', 'square', 'next-auth', 'zod', 'jose']);
 const EXIT_EMPTY_GRACE_MS = 3000;
+export const SHORT_SP_MAX_CHARS = 550;
+export const SHORT_SP_MAX_TOKENS = 160;
 
 function parseWorkerMode(args: string[]): WorkerMode {
   const flag = args.find((a) => a.startsWith('--mode='));
@@ -119,10 +121,21 @@ export function evaluateAstOverride(
     return null;
   }
 
+  const isShortSpWrapper =
+    hasSql &&
+    module.astSqlArtifacts.storedProcedures.length <= 1 &&
+    !module.astMetadata.hasTryCatch &&
+    module.astHttpMethods.length < 2 &&
+    module.rawAstCode.trim().length <= SHORT_SP_MAX_CHARS &&
+    module.astMetadata.tokenEstimate <= SHORT_SP_MAX_TOKENS;
+
   const isComplex =
-    module.astMetadata.tokenEstimate >= 350 ||
-    (hasSql && module.astMetadata.hasTryCatch) ||
-    module.astHttpMethods.length >= 2;
+    !isShortSpWrapper &&
+    (module.astMetadata.tokenEstimate >= 350 ||
+      (hasSql && module.astMetadata.hasTryCatch) ||
+      (hasSql && module.astSqlArtifacts.storedProcedures.length >= 2) ||
+      (hasSql && module.rawAstCode.trim().length > SHORT_SP_MAX_CHARS) ||
+      module.astHttpMethods.length >= 2);
   const route: TriageRoute = isComplex ? 'reconstruct_nightly' : 'extract_fast';
   const domain = hasSql
     ? 'database-sql'
@@ -134,9 +147,11 @@ export function evaluateAstOverride(
     skip: false,
     triageResult: {
       route,
-      complexity: isComplex ? 'high' : 'medium',
+      complexity: isComplex ? 'high' : isShortSpWrapper ? 'low' : 'medium',
       domain,
-      reason: `Override AST (${reasons.join('; ')})`,
+      reason: isShortSpWrapper
+        ? `Override AST wrapper SP corto (${module.rawAstCode.trim().length} chars <= ${SHORT_SP_MAX_CHARS}, sin try/catch) -> extract_fast`
+        : `Override AST (${reasons.join('; ')})`,
       needsReconstruction: true,
       routingSource: 'ast_override',
     },
@@ -688,12 +703,16 @@ async function runDayMode(
   repo: PostgresRepoV2,
   queue: RabbitMQTopology,
   validator: CodeValidatorService,
-  trackInFlight: (delta: number) => void
+  trackInFlight: (delta: number) => void,
+  options?: { skipDocs?: boolean; progress?: StageProgressReporter }
 ): Promise<void> {
   const runSerial = createSerialMutex();
   const extractQueue = RABBITMQ_TOPOLOGY.queues.extractFast.name;
   const docsQueue = RABBITMQ_TOPOLOGY.queues.docsArchitect.name;
-  console.log(`[Worker:day] Escuchando serialmente '${extractQueue}' (raw_code) y '${docsQueue}'...`);
+  const skipDocs = Boolean(options?.skipDocs);
+  console.log(
+    `[Worker:day] Escuchando serialmente '${extractQueue}' (raw_code)${skipDocs ? ' (--skip-docs activo)' : ` y '${docsQueue}'`}...`
+  );
 
   await queue.consumeSequential<ExtractFastTaskMessage>(extractQueue, async (payload) => {
     trackInFlight(1);
@@ -769,7 +788,7 @@ async function runDayMode(
           null
         );
 
-        const escalateToDocs = shouldSendToArchitectDocs(mod);
+        const escalateToDocs = !skipDocs && shouldSendToArchitectDocs(mod);
         if (escalateToDocs) {
           const nextMsg: DocsArchitectTaskMessage = {
             moduleId: mod.id,
@@ -782,7 +801,7 @@ async function runDayMode(
         }
 
         console.log(
-          `[Worker:day:extract] ${mod.chunkName} -> valid=${validation.isValid}, escalateDocs=${escalateToDocs} (${output.telemetry.durationMs}ms)`
+          `[Worker:day:extract] ${mod.chunkName} -> valid=${validation.isValid}, escalateDocs=${escalateToDocs} (${output.telemetry.durationMs}ms)${options?.progress ? options.progress.tick() : ''}`
         );
       });
     } finally {
@@ -790,6 +809,10 @@ async function runDayMode(
       trackInFlight(-1);
     }
   });
+
+  if (skipDocs) {
+    return;
+  }
 
   await queue.consumeSequential<DocsArchitectTaskMessage>(docsQueue, async (payload) => {
     trackInFlight(1);
@@ -845,7 +868,7 @@ async function runDayMode(
 
         await writeCandidateFiles(env, mod, null, docsMd);
         console.log(
-          `[Worker:day:architect] ${mod.chunkName} -> valid=${mergedValidation.isValid} (${output.telemetry.durationMs}ms)`
+          `[Worker:day:architect] ${mod.chunkName} -> valid=${mergedValidation.isValid} (${output.telemetry.durationMs}ms)${options?.progress ? options.progress.tick() : ''}`
         );
       });
     } finally {
@@ -942,6 +965,7 @@ export async function processNightlyMessage(
     queue: Pick<RabbitMQTopology, 'publish'>;
     validator: CodeValidatorService;
     writeFiles?: boolean;
+    skipDocs?: boolean;
   }
 ): Promise<{ valid: boolean; enqueuedDocs: boolean }> {
   const mod = await deps.repo.getModuleById(payload.moduleId);
@@ -1027,7 +1051,7 @@ export async function processNightlyMessage(
   }
 
   let enqueuedDocs = false;
-  if (shouldSendToArchitectDocs(mod) && !mod.documentationMd?.trim()) {
+  if (!deps.skipDocs && shouldSendToArchitectDocs(mod) && !mod.documentationMd?.trim()) {
     const docsMsg: DocsArchitectTaskMessage = {
       moduleId: mod.id,
       projectName: mod.projectName,
@@ -1053,15 +1077,28 @@ async function runNightlyMode(
   repo: PostgresRepoV2,
   queue: RabbitMQTopology,
   validator: CodeValidatorService,
-  trackInFlight: (delta: number) => void
+  trackInFlight: (delta: number) => void,
+  options?: { skipDocs?: boolean; progress?: StageProgressReporter }
 ): Promise<void> {
   const queueName = RABBITMQ_TOPOLOGY.queues.reconstructNightly.name;
-  console.log(`[Worker:nightly] Escuchando '${queueName}' (qwen2.5-coder:7b raw_code)...`);
+  console.log(
+    `[Worker:nightly] Escuchando '${queueName}' (qwen2.5-coder:7b raw_code${options?.skipDocs ? ', --skip-docs' : ''})...`
+  );
 
   await queue.consumeSequential<ReconstructNightlyTaskMessage>(queueName, async (payload) => {
     trackInFlight(1);
     try {
-      await processNightlyMessage(payload, { env, ollama, repo, queue, validator });
+      await processNightlyMessage(payload, {
+        env,
+        ollama,
+        repo,
+        queue,
+        validator,
+        skipDocs: Boolean(options?.skipDocs),
+      });
+      if (options?.progress) {
+        console.log(`[Worker:nightly]${options.progress.tick()}`);
+      }
     } finally {
       await logRemainingQueueCount(queue, queueName);
       trackInFlight(-1);
@@ -1069,11 +1106,41 @@ async function runNightlyMode(
   });
 }
 
-async function main(): Promise<void> {
-  const env = loadEnv();
-  const args = process.argv.slice(2);
-  const mode = parseWorkerMode(args);
-  const exitWhenEmpty = args.includes('--exit-when-empty');
+export interface StageProgressReporter {
+  tick: () => string;
+}
+
+function createStageProgressReporter(totalHint: number | undefined): StageProgressReporter | undefined {
+  if (!totalHint || totalHint <= 0) return undefined;
+  let done = 0;
+  const startedAt = Date.now();
+  return {
+    tick: () => {
+      done += 1;
+      const pct = Math.min(100, Math.round((done / totalHint) * 100));
+      const elapsedSec = Math.max(1, (Date.now() - startedAt) / 1000);
+      const remaining = Math.max(0, totalHint - done);
+      const etaSec = Math.round((elapsedSec / done) * remaining);
+      return ` [progreso: ${done}/${totalHint} | ${pct}% | ETA ~${etaSec}s]`;
+    },
+  };
+}
+
+export interface RunWorkerStageOptions {
+  env?: AppEnvConfig;
+  exitWhenEmpty?: boolean;
+  skipDocs?: boolean;
+  totalHint?: number;
+  registerSignalHandlers?: boolean;
+}
+
+export async function runWorkerStage(
+  mode: WorkerMode,
+  options: RunWorkerStageOptions = {}
+): Promise<void> {
+  const env = options.env ?? loadEnv();
+  const exitWhenEmpty = Boolean(options.exitWhenEmpty);
+  const skipDocs = Boolean(options.skipDocs);
   const lockName = lockForMode(mode);
   const ownerId = `${os.hostname()}:${process.pid}:${randomUUID().slice(0, 8)}`;
 
@@ -1092,11 +1159,10 @@ async function main(): Promise<void> {
 
   const lock = await repo.acquireLock(lockName, ownerId, mode, env.pipeline.lockTtlSeconds);
   if (!lock) {
-    console.error(
+    await repo.close();
+    throw new Error(
       `[Worker:${mode}] Candado '${lockName}' ocupado por otro proceso. Abortando para proteger VRAM/RAM.`
     );
-    await repo.close();
-    process.exit(2);
   }
 
   console.log(
@@ -1129,14 +1195,22 @@ async function main(): Promise<void> {
     resolveShutdown?.();
   };
 
-  process.on('SIGINT', () => {
+  const onSigInt = () => {
     void handleShutdown('SIGINT');
-  });
-  process.on('SIGTERM', () => {
+  };
+  const onSigTerm = () => {
     void handleShutdown('SIGTERM');
-  });
+  };
+  if (options.registerSignalHandlers !== false) {
+    process.on('SIGINT', onSigInt);
+    process.on('SIGTERM', onSigTerm);
+  }
 
-  const modeQueues = queuesForMode(mode);
+  const modeQueues =
+    mode === 'day' && skipDocs
+      ? [RABBITMQ_TOPOLOGY.queues.extractFast.name]
+      : queuesForMode(mode);
+  const progress = createStageProgressReporter(options.totalHint);
 
   try {
     await queue.connect();
@@ -1147,11 +1221,17 @@ async function main(): Promise<void> {
       if (mode === 'triage') {
         await runTriageMode(ollama, repo, queue, validator, trackInFlight);
       } else if (mode === 'day') {
-        await runDayMode(env, ollama, repo, queue, validator, trackInFlight);
+        await runDayMode(env, ollama, repo, queue, validator, trackInFlight, {
+          skipDocs,
+          ...(progress ? { progress } : {}),
+        });
       } else if (mode === 'vision') {
         await runVisionMode(ollama, repo, queue, validator, trackInFlight);
       } else if (mode === 'nightly') {
-        await runNightlyMode(env, ollama, repo, queue, validator, trackInFlight);
+        await runNightlyMode(env, ollama, repo, queue, validator, trackInFlight, {
+          skipDocs,
+          ...(progress ? { progress } : {}),
+        });
       }
 
       if (exitWhenEmpty) {
@@ -1165,11 +1245,32 @@ async function main(): Promise<void> {
       }
     }
   } finally {
+    if (options.registerSignalHandlers !== false) {
+      process.off('SIGINT', onSigInt);
+      process.off('SIGTERM', onSigTerm);
+    }
     clearInterval(renewTimer);
     await queue.close().catch(() => undefined);
     await repo.releaseLock(lockName, ownerId).catch(() => undefined);
     await repo.close().catch(() => undefined);
     console.log(`[Worker:${mode}] Candado '${lockName}' liberado. Proceso finalizado.`);
+  }
+}
+
+async function main(): Promise<void> {
+  const env = loadEnv();
+  const args = process.argv.slice(2);
+  const mode = parseWorkerMode(args);
+  const exitWhenEmpty = args.includes('--exit-when-empty');
+  const skipDocs = args.includes('--skip-docs');
+  try {
+    await runWorkerStage(mode, { env, exitWhenEmpty, skipDocs });
+  } catch (err) {
+    if (err instanceof Error && err.message.includes('ocupado por otro proceso')) {
+      console.error(err.message);
+      process.exit(2);
+    }
+    throw err;
   }
 }
 

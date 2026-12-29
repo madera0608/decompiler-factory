@@ -8,6 +8,7 @@ import { RABBITMQ_TOPOLOGY } from '../config/models.ts';
 import type { AppLayer, EmbedTaskMessage, ParsedChunkV2 } from '../domain/types.ts';
 import { AstMetadataExtractor } from '../infrastructure/ast/AstMetadataExtractor.ts';
 import { AstParserService } from '../infrastructure/ast/AstParserService.ts';
+import { resolveProjectRoot } from '../infrastructure/ast/ProjectScannerService.ts';
 import { PostgresRepoV2 } from '../infrastructure/database/PostgresRepoV2.ts';
 import { RabbitMQTopology } from '../infrastructure/queue/RabbitMQTopology.ts';
 
@@ -172,7 +173,7 @@ async function main(): Promise<void> {
   const force = args.includes('--force');
   const dryRun = args.includes('--dry-run');
 
-  const targetDir = resolveTargetDir(folderArg, env.inputDir);
+  const targetDir = await resolveProjectRoot(folderArg, env.inputDir);
   const metadataExtractor = new AstMetadataExtractor();
   const astService = new AstParserService({
     maxChunkChars: env.pipeline.maxChunkChars,
@@ -181,7 +182,7 @@ async function main(): Promise<void> {
 
   const files = await collectFiles(astService, targetDir, isBundle);
   console.log(
-    `[Ingest v2.0.2] Proyecto="${projectName}" | Dir="${targetDir}" | Archivos=${files.length} | MAX_CHUNK_CHARS=${env.pipeline.maxChunkChars} | dryRun=${dryRun}`
+    `[Ingest v2.1.0] Proyecto="${projectName}" | Dir="${targetDir}" | Archivos=${files.length} | MAX_CHUNK_CHARS=${env.pipeline.maxChunkChars} | dryRun=${dryRun}`
   );
 
   if (dryRun) {
@@ -256,7 +257,7 @@ async function main(): Promise<void> {
     }
 
     console.log(
-      `\n[Ingest v2.0.2] Resumen: total=${totalChunks}, encolados=${enqueuedChunks}, skipped_runtime=${skippedRuntime}, sin_cambios=${unchangedChunks}, errores=${failedChunks}`
+      `\n[Ingest v2.1.0] Resumen: total=${totalChunks}, encolados=${enqueuedChunks}, skipped_runtime=${skippedRuntime}, sin_cambios=${unchangedChunks}, errores=${failedChunks}`
     );
   } finally {
     await queue.close();
@@ -270,7 +271,7 @@ const isDirectRun =
 
 if (isDirectRun) {
   main().catch((err) => {
-    console.error('[Ingest v2.0.2] Error fatal:', err);
+    console.error('[Ingest v2.1.0] Error fatal:', err);
     process.exit(1);
   });
 }

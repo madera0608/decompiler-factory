@@ -1,4 +1,4 @@
-# decompiler-factory v2.0.4
+# decompiler-factory v2.1.0
 
 Pipeline local de ingeniería inversa AST + RAG + Ollama `0.40.26` multi-modelo para la aplicación **epay** (Next.js `^15.5.12` + React `^19.1.0` compilado en modo standalone, **sin source maps `.map`**).
 
@@ -73,6 +73,24 @@ Modelos retirados: `nomic-embed-text`, `qwen2:7b`, `qwen2:1.5b`, `qwen2:0.5b`, `
 
 Todas las colas son durables, consumen con `prefetch(1)` y aplican hasta `QUEUE_MAX_RETRIES=2` reintentos con header `x-retry-count` antes de enviar a `q.dlq`.
 
+## Inicio Rápido (`v2.1.0` Autopilot — 1 comando)
+
+```bash
+# 1) Recuperación determinista inmediata (sin LLM, PG ni RabbitMQ): genera recovered/, PROJECT_MAP.md y project_index.json
+npm run auto -- /ruta/a/epay-standalone --project=epay --deterministic-only
+
+# 2) Vista previa con clasificación vendor/runtime y ETA sin escribir archivos
+npm run auto -- /ruta/a/epay-standalone --project=epay --dry-run
+
+# 3) Pipeline rápido (determinista + ingest + embed + triage AST-first + 1.5b + granite4 + assemble)
+npm run auto -- /ruta/a/epay-standalone --project=epay --fast-only
+
+# 4) Pipeline completo con reconstrucción pesada 7b para módulos complejos (+ segunda pasada docs)
+npm run auto -- /ruta/a/epay-standalone --project=epay --include-nightly
+```
+
+*(Flags extra: `--skip-docs`, `--max-llm-chunks=<N>`, `--reset`, `--help`.)*
+
 ## Despliegue Paso a Paso en Ubuntu 24.04 LTS
 
 1. **Actualizar código y dependencias (Node.js v24):**
@@ -93,16 +111,16 @@ Todas las colas son durables, consumen con `prefetch(1)` y aplican hasta `QUEUE_
    npm run typecheck
    npm test
    ```
-5. **Ejecutar ingesta (AST determinista + desempaquetado Webpack server + cola `q.embed`):**
+5. **Ejecución recomendada (`npm run auto`) o manual por etapas:**
    ```bash
-   # Paso previo seguro: inspeccionar fragmentos sin conectar a PG/RabbitMQ
-   npm run ingest -- prueba-api --dry-run
+   # Paso recomendado (1 solo comando, reanudable sin --reset):
+   npm run auto -- /home/admin-ia/standAlone --project=epay --fast-only
 
-   # Acepta ruta relativa (`prueba-api`), con prefijo (`input/prueba-api`, `./input/prueba-api`) o absoluta
+   # Alternativa manual por etapas (si necesitas depurar un archivo o cola puntual):
+   npm run ingest -- prueba-api --dry-run
    npm run ingest -- epay/.next/server/app --project=epay --layer=backend_nextjs
-   npm run ingest -- epay/.next/static/chunks --project=epay --layer=frontend_react --bundle
    ```
-   *(Flags soportados: `--project=<nombre>`, `--layer=auto|backend_nextjs|frontend_react|shared`, `--bundle`, `--force`, `--dry-run`).*
+   *(Flags de `ingest`: `--project=<nombre>`, `--layer=auto|backend_nextjs|frontend_react|shared`, `--bundle`, `--force`, `--dry-run`).*
 6. **Ejecutar workers respetando candados `gpu-slot` / `cpu-slot`:**
    ```bash
    # GPU 940M (uno a la vez; --exit-when-empty libera candado y descarga el modelo al vaciar la cola)
@@ -121,7 +139,7 @@ Todas las colas son durables, consumen con `prefetch(1)` y aplican hasta `QUEUE_
 
 ## Roadmap
 
-- **`v2.1` (siguiente hito):** Panel web ligero de observabilidad (estado de colas, métricas `llm_executions_v2`, tasa de `prompt_eval_cached_count`, alertas de validación, estado de `runtime_locks_v2`) y disparo seguro de modos del worker respetando candados `gpu-slot` / `cpu-slot`.
+- **`v2.2.0` (siguiente hito):** Panel web ligero de observabilidad (consumiendo `project_index.json`, estado de colas, métricas `llm_executions_v2`, tasa de `prompt_eval_cached_count`, alertas de validación y `runtime_locks_v2`) y disparo seguro de modos respetando candados `gpu-slot` / `cpu-slot`.
 
 ## Documentación Versionada y Sincronización
 
@@ -132,4 +150,5 @@ Todas las colas son durables, consumen con `prefetch(1)` y aplican hasta `QUEUE_
 - [docs/versions/v2.0.2.md](docs/versions/v2.0.2.md) — Histórico inmutable v2.0.2 (filtro runtime Nivel 2, propagación HTTP al handler y `headerContext` por chunk)
 - [docs/versions/v2.0.3.md](docs/versions/v2.0.3.md) — Histórico inmutable v2.0.3 (reconstrucción TS directa `raw_code`, validador AST sustantivo, triage AST-first y encadenado `nightly` → `granite4:tiny-h`)
 - [docs/versions/v2.0.4.md](docs/versions/v2.0.4.md) — Histórico inmutable v2.0.4 (aislamiento RAG anti-alucinación, preservación de exports Webpack e higiene de prompts/validador)
+- [docs/versions/v2.1.0.md](docs/versions/v2.1.0.md) — Histórico inmutable v2.1.0 (Full-Project Autopilot: escáner global, clasificador vendor, `recovered/`, `PROJECT_MAP.md` y `npm run auto`)
 - [docs/sync/LATEST_HANDOFF.md](docs/sync/LATEST_HANDOFF.md) — Reporte mutable de sincronización Gemini ↔ Antigravity

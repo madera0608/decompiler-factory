@@ -1,0 +1,2235 @@
+// src/infrastructure/ast/ProjectScannerService.ts
+// Escaner global Next.js standalone (v2.1.0): descubrimiento automatico, indice Webpack cruzado,
+// clasificacion determinista vendor/runtime/stub, desminificacion AST y generacion de PROJECT_MAP.md.
+
+import { createHash } from 'node:crypto';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import * as parser from '@babel/parser';
+import _traverse from '@babel/traverse';
+import _generate from '@babel/generator';
+import * as prettier from 'prettier';
+import type { AppLayer, SkipCategory } from '../../domain/types.ts';
+import {
+  AstMetadataExtractor,
+  estimateTokens,
+  isNextRuntimeBoilerplate,
+  isNodeBuiltin,
+  type ParsedAst,
+} from './AstMetadataExtractor.ts';
+
+// Compatibilidad ESM/CJS para Babel en Node 24 + tsx
+const traverse =
+  (_traverse as unknown as { default?: typeof _traverse }).default ?? _traverse;
+const generate =
+  (_generate as unknown as { default?: typeof _generate }).default ?? _generate;
+
+type BabelNode = Parameters<typeof generate>[0];
+
+export const VENDOR_LARGE_FILE_BYTES = 150 * 1024;
+export const TRIVIAL_STUB_MAX_CHARS = 65;
+
+const SERVER_RUNTIME_FILENAMES = [
+  /^webpack-runtime\.[cm]?js$/i,
+  /^webpack-[a-f0-9_-]+\.[cm]?js$/i,
+  /^polyfills-[a-f0-9_-]+\.[cm]?js$/i,
+  /^framework-[a-f0-9_-]+\.[cm]?js$/i,
+  /^main-app-[a-f0-9_-]+\.[cm]?js$/i,
+];
+
+const STATIC_RUNTIME_FILENAMES = [
+  ...SERVER_RUNTIME_FILENAMES,
+  /^main-[a-f0-9_-]+\.[cm]?js$/i,
+];
+
+const IGNORED_DIRS = new Set(['node_modules', 'public', '.git', '_unpacked']);
+
+const HTTP_METHODS = new Set(['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'HEAD', 'OPTIONS']);
+
+interface VendorRule {
+  pkg: string;
+  requirePackage?: boolean;
+  strongMarkers: string[];
+  markers: string[];
+  minMarkerHits: number;
+}
+
+const VENDOR_RULES: VendorRule[] = [
+  {
+    pkg: 'mssql',
+    strongMarkers: ['tedious', 'sp_prepare', 'sp_execute', 'sp_unprepare'],
+    markers: ['tedious', 'tarn', 'sp_prepare', 'sp_execute', 'sp_unprepare', 'ConnectionPool'],
+    minMarkerHits: 2,
+  },
+  {
+    pkg: 'swr',
+    requirePackage: true,
+    strongMarkers: ['useSWRConfig', 'SWRGlobalState', 'swr/_internal'],
+    markers: ['useSWRConfig', 'SWRConfig', 'SWRGlobalState', 'INFINITE_PREFIX', 'unstable_serialize', 'swr/_internal', '__SWR_'],
+    minMarkerHits: 2,
+  },
+  {
+    pkg: 'pino',
+    requirePackage: true,
+    strongMarkers: ['pino-std-serializers', 'thread-stream'],
+    markers: ['pino-std-serializers', 'pino.levels', 'sonic-boom', 'thread-stream'],
+    minMarkerHits: 2,
+  },
+  {
+    pkg: '@opentelemetry',
+    strongMarkers: ['@opentelemetry/', 'BasicTracerProvider'],
+    markers: ['@opentelemetry/', 'OTEL_', 'SpanStatusCode', 'BasicTracerProvider', 'trace.getTracer'],
+    minMarkerHits: 2,
+  },
+  {
+    pkg: 'next',
+    strongMarkers: ['next/dist/compiled', 'AppRouteRouteModule'],
+    markers: ['next/dist/compiled', 'next/dist/server/app-render', 'next/dist/shared/lib', 'AppRouteRouteModule', 'NodeNextRequest'],
+    minMarkerHits: 2,
+  },
+  {
+    pkg: 'react-dom',
+    strongMarkers: ['__SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED', 'createRootImpl'],
+    markers: ['react-dom', 'ReactDOM', '__SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED', 'createRootImpl', 'renderWithHooks'],
+    minMarkerHits: 2,
+  },
+  {
+    pkg: 'scheduler',
+    strongMarkers: ['unstable_scheduleCallback', 'unstable_runWithPriority'],
+    markers: ['scheduler', 'unstable_scheduleCallback', 'unstable_runWithPriority'],
+    minMarkerHits: 2,
+  },
+  {
+    pkg: 'jose',
+    requirePackage: true,
+    strongMarkers: ['JOSEError', 'decodeProtectedHeader'],
+    markers: ['CompactSign', 'jwtVerify', 'decodeProtectedHeader', 'JOSEError', 'JWSSignatureVerificationFailed'],
+    minMarkerHits: 3,
+  },
+  {
+    pkg: 'sharp',
+    requirePackage: true,
+    strongMarkers: ['libvips', 'sharp/lib'],
+    markers: ['sharp-', 'libvips', 'sharp/lib'],
+    minMarkerHits: 2,
+  },
+  {
+    pkg: 'zod',
+    requirePackage: true,
+    strongMarkers: ['ZodIssueCode', 'ZodParsedType', 'addIssueToContext'],
+    markers: ['ZodIssueCode', 'ZodParsedType', 'addIssueToContext', 'ZodError', 'ZodFirstPartyTypeKind'],
+    minMarkerHits: 2,
+  },
+  {
+    pkg: 'stripe',
+    requirePackage: true,
+    strongMarkers: ['StripeResource', 'StripeAPIError', 'stripe-node'],
+    markers: ['StripeResource', 'StripeAPIError', 'api.stripe.com', 'stripe-node'],
+    minMarkerHits: 2,
+  },
+  {
+    pkg: 'square',
+    requirePackage: true,
+    strongMarkers: ['SquareError', 'connect.squareup.com'],
+    markers: ['squareupsandbox', 'connect.squareup.com', 'SquareError'],
+    minMarkerHits: 2,
+  },
+  {
+    pkg: 'plaid',
+    requirePackage: true,
+    strongMarkers: ['PlaidApi', 'plaid-node'],
+    markers: ['PlaidApi', 'plaid-node', 'production.plaid.com'],
+    minMarkerHits: 2,
+  },
+];
+
+const CUSTOM_SP_RE = /\busp_[a-zA-Z0-9_]+/i;
+const API_HANDLER_RE = /\bNextResponse\b|\bRouteKind\.APP_ROUTE\b/;
+
+export interface DiscoveredFile {
+  absolutePath: string;
+  relativePath: string;
+  mirrorPath: string;
+  layer: AppLayer;
+  sizeBytes: number;
+  fileName: string;
+}
+
+export interface DiscoveredProject {
+  rootDir: string;
+  nextDir: string;
+  projectName: string;
+  packageJsonPath: string | null;
+  declaredDependencies: string[];
+  files: DiscoveredFile[];
+  skippedRuntimeFiles: SkippedFileEntry[];
+}
+
+export interface RawWebpackModuleInfo {
+  moduleId: string;
+  sourceFile: string;
+  mirrorPath: string;
+  layer: AppLayer;
+  bundleKind: 'server' | 'client';
+  webpackChunkId: number | string | null;
+  entryModuleId: number | string | null;
+  externalChunkIds: number[];
+  requireParamName: string | null;
+  isStub: boolean;
+  isShim: boolean;
+  requiredPackage: string | null;
+  reexportTargetId: string | null;
+  bodyCode: string;
+  exports: string[];
+  httpMethods: string[];
+  hasCustomSql: boolean;
+  storedProcedures: string[];
+  envVars: string[];
+  referencedModuleIds: string[];
+}
+
+export interface VendorClassification {
+  isVendor: boolean;
+  skipCategory: SkipCategory | null;
+  matchedVendorPackage: string | null;
+  reason: string | null;
+}
+
+export interface GlobalModuleEntry {
+  moduleId: string;
+  sourceFile: string;
+  mirrorPath: string;
+  layer: AppLayer;
+  reexportTargetId: string | null;
+  requiredPackage: string | null;
+  exports: string[];
+  hasCustomSql: boolean;
+  storedProcedures: string[];
+  codeLength: number;
+  isVendor: boolean;
+  matchedVendorPackage: string | null;
+  skipCategory: SkipCategory | null;
+}
+
+export interface GlobalModuleMap {
+  entries: Map<string, GlobalModuleEntry[]>;
+  byId: Map<string, GlobalModuleEntry>;
+  declaredDependencies: Set<string>;
+}
+
+export interface ResolvedModuleRef {
+  moduleId: string;
+  target: string;
+  kind: 'package' | 'cross_file' | 'builtin' | 'unresolved';
+  exports: string[];
+}
+
+export interface SkippedFileEntry {
+  relativePath: string;
+  layer: AppLayer;
+  sizeBytes: number;
+  skipCategory: SkipCategory;
+  matchedVendorPackage: string | null;
+  reason: string;
+}
+
+export interface RecoveredModuleSection {
+  moduleId: string;
+  isEntry: boolean;
+  deminifiedCode: string;
+  exports: string[];
+  httpMethods: string[];
+  storedProcedures: string[];
+  envVars: string[];
+  resolvedRefs: ResolvedModuleRef[];
+}
+
+export interface RecoveredFileEntry {
+  absolutePath: string;
+  relativePath: string;
+  mirrorPath: string;
+  outputRelativePath: string;
+  layer: AppLayer;
+  sizeBytes: number;
+  contentSha256: string;
+  moduleIds: string[];
+  httpMethods: string[];
+  routes: string[];
+  storedProcedures: string[];
+  envVars: string[];
+  exports: string[];
+  externalChunkIds: number[];
+  resolvedRefs: ResolvedModuleRef[];
+  recoveredCode: string;
+  sections: RecoveredModuleSection[];
+  estTokens: number;
+  estimatedBusinessChunks: number;
+  hasTryCatch: boolean;
+  isComplexNightly: boolean;
+  isShortSpWrapper: boolean;
+}
+
+export interface ProjectEtaEstimate {
+  fastOnlyChunks: number;
+  docsChunks: number;
+  nightlyChunks: number;
+  fastOnlySeconds: number;
+  includeNightlySeconds: number;
+}
+
+export interface ProjectScanSummary {
+  totalFilesDiscovered: number;
+  businessFiles: number;
+  skippedVendorFiles: number;
+  skippedRuntimeFiles: number;
+  skippedStubModules: number;
+  skippedShimModules: number;
+  totalBusinessModules: number;
+  estimatedBusinessChunks: number;
+  apiRoutesCount: number;
+  sharedChunksCount: number;
+  frontendChunksCount: number;
+  uniqueStoredProcedures: string[];
+  uniqueEnvVars: string[];
+}
+
+export interface ProjectIndexJson {
+  version: '2.1.0';
+  projectName: string;
+  generatedAt: string;
+  rootDir: string;
+  declaredDependencies: string[];
+  summary: ProjectScanSummary;
+  etaEstimate: ProjectEtaEstimate;
+  apiRoutes: Array<{
+    route: string;
+    relativePath: string;
+    recoveredFile: string;
+    httpMethods: string[];
+    storedProcedures: string[];
+    exports: string[];
+    externalChunkIds: number[];
+    resolvedRefs: string[];
+  }>;
+  sharedChunks: Array<{
+    relativePath: string;
+    recoveredFile: string;
+    moduleIds: string[];
+    storedProcedures: string[];
+    exports: string[];
+    resolvedRefs: string[];
+  }>;
+  frontendChunks: Array<{
+    relativePath: string;
+    recoveredFile: string;
+    moduleIds: string[];
+    exports: string[];
+    resolvedRefs: string[];
+  }>;
+  skippedFiles: SkippedFileEntry[];
+  moduleMap: Array<{
+    moduleId: string;
+    resolvedTarget: string | null;
+    sourceFile: string;
+    layer: AppLayer;
+    exports: string[];
+    skipCategory: SkipCategory | null;
+  }>;
+}
+
+export interface ProjectScanResult {
+  project: DiscoveredProject;
+  moduleMap: GlobalModuleMap;
+  recoveredFiles: RecoveredFileEntry[];
+  skippedFiles: SkippedFileEntry[];
+  summary: ProjectScanSummary;
+  etaEstimate: ProjectEtaEstimate;
+  projectIndex: ProjectIndexJson;
+  projectMapMarkdown: string;
+}
+
+async function pathExists(target: string): Promise<boolean> {
+  try {
+    await fs.access(target);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function getLiteralModuleId(node: { type: string; value?: unknown; name?: string }): string | null {
+  if (node.type === 'NumericLiteral' && typeof node.value === 'number') return String(node.value);
+  if (node.type === 'StringLiteral' && typeof node.value === 'string') return node.value;
+  if (node.type === 'Identifier' && typeof node.name === 'string') return node.name;
+  return null;
+}
+
+function getPropertyKeyName(node: { type: string; name?: string; value?: unknown }): string | null {
+  if (node.type === 'Identifier' && typeof node.name === 'string') return node.name;
+  if (node.type === 'StringLiteral' && typeof node.value === 'string') return node.value;
+  return null;
+}
+
+function extractRequireShim(fnNode: {
+  params?: Array<{ type: string; name?: string }>;
+  body?: {
+    type: string;
+    body?: Array<{ type: string; expression?: unknown }>;
+    left?: unknown;
+    right?: unknown;
+  };
+}): string | null {
+  const body = fnNode.body;
+  if (!body) return null;
+
+  const inspectAssign = (expr: unknown): string | null => {
+    if (!expr || typeof expr !== 'object') return null;
+    const assign = expr as {
+      type?: string;
+      left?: { type?: string; object?: { type?: string; name?: string }; property?: { type?: string; name?: string } };
+      right?: {
+        type?: string;
+        callee?: { type?: string; name?: string };
+        arguments?: Array<{ type?: string; value?: unknown }>;
+      };
+    };
+    if (assign.type !== 'AssignmentExpression') return null;
+    if (assign.left?.type !== 'MemberExpression' || assign.left.property?.name !== 'exports') {
+      return null;
+    }
+    const exportsParam = fnNode.params?.[0];
+    const targetOk =
+      (exportsParam?.type === 'Identifier' && assign.left.object?.name === exportsParam.name) ||
+      assign.left.object?.name === 'module';
+    if (!targetOk) return null;
+    if (
+      assign.right?.type === 'CallExpression' &&
+      assign.right.callee?.type === 'Identifier' &&
+      assign.right.callee.name === 'require' &&
+      assign.right.arguments?.length === 1 &&
+      assign.right.arguments[0]?.type === 'StringLiteral' &&
+      typeof assign.right.arguments[0].value === 'string'
+    ) {
+      return assign.right.arguments[0].value;
+    }
+    return null;
+  };
+
+  if (body.type === 'AssignmentExpression') return inspectAssign(body);
+  if (body.type === 'BlockStatement' && Array.isArray(body.body)) {
+    const nonStrict = body.body.filter((stmt) => {
+      if (stmt.type !== 'ExpressionStatement') return true;
+      const expr = stmt.expression as { type?: string; value?: string } | undefined;
+      return !(expr?.type === 'StringLiteral' && expr.value === 'use strict');
+    });
+    if (nonStrict.length === 1 && nonStrict[0]?.type === 'ExpressionStatement') {
+      return inspectAssign(nonStrict[0].expression);
+    }
+  }
+  return null;
+}
+
+function extractReexportTargetId(fnNode: {
+  params?: Array<{ type: string; name?: string }>;
+  body?: {
+    type: string;
+    body?: Array<{ type: string; expression?: unknown; argument?: unknown }>;
+  };
+}): string | null {
+  const reqParam = fnNode.params?.[2];
+  const reqName = reqParam?.type === 'Identifier' ? reqParam.name : null;
+  if (!reqName) return null;
+
+  const body = fnNode.body;
+  if (!body || body.type !== 'BlockStatement' || !Array.isArray(body.body)) {
+    return null;
+  }
+
+  const nonStrict = body.body.filter((stmt) => {
+    if (stmt.type !== 'ExpressionStatement') return true;
+    const expr = stmt.expression as { type?: string; value?: string } | undefined;
+    return !(expr?.type === 'StringLiteral' && expr.value === 'use strict');
+  });
+  if (nonStrict.length !== 1) return null;
+  const only = nonStrict[0];
+  if (!only) return null;
+
+  const extractCallId = (call: unknown): string | null => {
+    if (!call || typeof call !== 'object') return null;
+    const c = call as {
+      type?: string;
+      callee?: { type?: string; name?: string };
+      arguments?: Array<{ type?: string; value?: unknown }>;
+    };
+    if (
+      c.type === 'CallExpression' &&
+      c.callee?.type === 'Identifier' &&
+      c.callee.name === reqName &&
+      c.arguments?.length === 1 &&
+      c.arguments[0] &&
+      typeof c.arguments[0].type === 'string'
+    ) {
+      return getLiteralModuleId(
+        c.arguments[0] as { type: string; value?: unknown; name?: string }
+      );
+    }
+    return null;
+  };
+
+  if (only.type === 'ExpressionStatement') {
+    const expr = only.expression as {
+      type?: string;
+      left?: { type?: string; property?: { type?: string; name?: string } };
+      right?: unknown;
+    };
+    if (
+      expr?.type === 'AssignmentExpression' &&
+      expr.left?.type === 'MemberExpression' &&
+      expr.left.property?.name === 'exports'
+    ) {
+      return extractCallId(expr.right);
+    }
+  }
+  if (only.type === 'ReturnStatement') {
+    return extractCallId(only.argument);
+  }
+  return null;
+}
+
+function isEmptyStub(fnNode: { body?: { type: string; body?: unknown[] } }): boolean {
+  return fnNode.body?.type === 'BlockStatement' && (fnNode.body.body?.length ?? 0) === 0;
+}
+
+function extractModuleQuickFacts(
+  code: string,
+  requireParamName: string | null
+): {
+  exports: string[];
+  httpMethods: string[];
+  storedProcedures: string[];
+  envVars: string[];
+  referencedModuleIds: string[];
+  hasCustomSql: boolean;
+} {
+  const exportsSet = new Set<string>();
+  const methodsSet = new Set<string>();
+  const spSet = new Set<string>();
+  const envSet = new Set<string>();
+  const refsSet = new Set<string>();
+
+  for (const m of code.matchAll(/\b(usp_[a-zA-Z0-9_]+)\b/gi)) {
+    if (m[1]) spSet.add(m[1]);
+  }
+  for (const m of code.matchAll(/process\.env\.([A-Z0-9_]+)/g)) {
+    if (m[1]) envSet.add(m[1]);
+  }
+
+  let parsed: ParsedAst | null = null;
+  try {
+    parsed = parser.parse(code, {
+      sourceType: 'unambiguous',
+      plugins: ['jsx', 'typescript', 'decorators-legacy'],
+    });
+  } catch {
+    try {
+      parsed = parser.parse(`function __df_scan__() {\n${code}\n}`, {
+        sourceType: 'unambiguous',
+        plugins: ['jsx', 'typescript', 'decorators-legacy'],
+      });
+    } catch {
+      parsed = null;
+    }
+  }
+
+  if (parsed) {
+    traverse(parsed, {
+      CallExpression(nodePath) {
+        const callee = nodePath.node.callee;
+        const arg0 = nodePath.node.arguments[0];
+        const arg1 = nodePath.node.arguments[1];
+
+        if (
+          requireParamName &&
+          callee.type === 'Identifier' &&
+          callee.name === requireParamName &&
+          arg0 &&
+          (arg0.type === 'NumericLiteral' || arg0.type === 'StringLiteral')
+        ) {
+          refsSet.add(String(arg0.value));
+        }
+
+        if (
+          callee.type === 'MemberExpression' &&
+          callee.property.type === 'Identifier' &&
+          callee.property.name === 'd' &&
+          arg1?.type === 'ObjectExpression'
+        ) {
+          for (const prop of arg1.properties) {
+            if (prop.type === 'ObjectProperty' || prop.type === 'ObjectMethod') {
+              const name = getPropertyKeyName(prop.key as { type: string; name?: string; value?: unknown });
+              if (name) {
+                exportsSet.add(name);
+                if (HTTP_METHODS.has(name)) methodsSet.add(name);
+              }
+            }
+          }
+        }
+
+        if (
+          callee.type === 'MemberExpression' &&
+          callee.property.type === 'Identifier' &&
+          callee.property.name === 'execute' &&
+          arg0?.type === 'StringLiteral'
+        ) {
+          if (CUSTOM_SP_RE.test(arg0.value)) {
+            spSet.add(arg0.value);
+          }
+        }
+      },
+      ExportNamedDeclaration(nodePath) {
+        const decl = nodePath.node.declaration;
+        if (decl && (decl.type === 'FunctionDeclaration' || decl.type === 'ClassDeclaration') && decl.id) {
+          exportsSet.add(decl.id.name);
+          if (HTTP_METHODS.has(decl.id.name)) methodsSet.add(decl.id.name);
+        }
+        if (decl?.type === 'VariableDeclaration') {
+          for (const d of decl.declarations) {
+            if (d.id.type === 'Identifier') {
+              exportsSet.add(d.id.name);
+              if (HTTP_METHODS.has(d.id.name)) methodsSet.add(d.id.name);
+            }
+          }
+        }
+        for (const spec of nodePath.node.specifiers) {
+          if (spec.type === 'ExportSpecifier') {
+            const name =
+              spec.exported.type === 'Identifier' ? spec.exported.name : spec.exported.value;
+            exportsSet.add(name);
+            if (HTTP_METHODS.has(name)) methodsSet.add(name);
+          }
+        }
+      },
+      MemberExpression(nodePath) {
+        const obj = nodePath.node.object;
+        const prop = nodePath.node.property;
+        if (
+          obj.type === 'MemberExpression' &&
+          obj.object.type === 'Identifier' &&
+          obj.object.name === 'process' &&
+          obj.property.type === 'Identifier' &&
+          obj.property.name === 'env'
+        ) {
+          if (!nodePath.node.computed && prop.type === 'Identifier') {
+            envSet.add(prop.name);
+          } else if (nodePath.node.computed && prop.type === 'StringLiteral') {
+            envSet.add(prop.value);
+          }
+        }
+      },
+    });
+  } else if (requireParamName) {
+    const escaped = requireParamName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const re = new RegExp(`\\b${escaped}\\(\\s*['"]?([a-zA-Z0-9_]+)['"]?\\s*\\)`, 'g');
+    for (const m of code.matchAll(re)) {
+      if (m[1]) refsSet.add(m[1]);
+    }
+  }
+
+  const sort = (s: Set<string>) => [...s].sort((a, b) => a.localeCompare(b));
+  return {
+    exports: sort(exportsSet),
+    httpMethods: sort(methodsSet),
+    storedProcedures: sort(spSet),
+    envVars: sort(envSet),
+    referencedModuleIds: [...refsSet].sort((a, b) => a.localeCompare(b, undefined, { numeric: true })),
+    hasCustomSql: spSet.size > 0,
+  };
+}
+
+function matchVendorRule(
+  code: string,
+  declaredDependencies: Set<string>
+): { pkg: string; hits: number; strongHit: boolean } | null {
+  let best: { pkg: string; hits: number; strongHit: boolean } | null = null;
+
+  for (const rule of VENDOR_RULES) {
+    if (
+      rule.requirePackage &&
+      declaredDependencies.size > 0 &&
+      !declaredDependencies.has(rule.pkg)
+    ) {
+      continue;
+    }
+
+    let hits = 0;
+    for (const marker of rule.markers) {
+      if (code.includes(marker)) hits += 1;
+    }
+    const strongHit = rule.strongMarkers.some((m) => code.includes(m));
+    if (hits >= rule.minMarkerHits || (strongHit && hits >= 2)) {
+      if (!best || hits > best.hits || (hits === best.hits && strongHit && !best.strongHit)) {
+        best = { pkg: rule.pkg, hits, strongHit };
+      }
+    }
+  }
+
+  return best;
+}
+
+/**
+ * Clasificador determinista a nivel de modulo Webpack.
+ */
+export function classifyVendorModule(
+  code: string,
+  options: {
+    filePath: string;
+    layer: AppLayer;
+    declaredDependencies: Set<string>;
+    storedProcedures?: string[];
+    httpMethods?: string[];
+  }
+): VendorClassification {
+  const trimmed = code.trim();
+  const hasCustomSp =
+    (options.storedProcedures?.length ?? 0) > 0 || CUSTOM_SP_RE.test(trimmed);
+  const isApiPath = options.filePath.replace(/\\/g, '/').includes('/app/api/');
+  const hasApiHandler =
+    (options.httpMethods?.length ?? 0) > 0 ||
+    API_HANDLER_RE.test(trimmed) ||
+    (isApiPath && /\b(?:await\s+[a-zA-Z0-9_$.]+\.json\s*\(|req(?:uest)?\.json\s*\()/.test(trimmed));
+
+  // Proteger siempre codigo de negocio propio
+  if (hasCustomSp || hasApiHandler) {
+    return { isVendor: false, skipCategory: null, matchedVendorPackage: null, reason: null };
+  }
+
+  // Trivial stub (< 65 chars sin SPs, sin rutas, sin exports de negocio)
+  if (trimmed.length < TRIVIAL_STUB_MAX_CHARS && !/\bexport\b/.test(trimmed)) {
+    return {
+      isVendor: false,
+      skipCategory: 'trivial_stub',
+      matchedVendorPackage: null,
+      reason: `Fragmento trivial (< ${TRIVIAL_STUB_MAX_CHARS} chars)`,
+    };
+  }
+
+  // Runtime interno Next.js
+  if (isNextRuntimeBoilerplate(trimmed, options.filePath)) {
+    return {
+      isVendor: false,
+      skipCategory: 'framework_runtime',
+      matchedVendorPackage: 'next',
+      reason: 'Boilerplate interno del runtime de Next.js',
+    };
+  }
+
+  // No marcar como vendor componentes de app cliente salvo match fuerte de react-dom/scheduler/swr internals
+  const isStaticAppChunk =
+    options.layer === 'frontend_react' &&
+    options.filePath.replace(/\\/g, '/').includes('/static/chunks/app/');
+
+  const match = matchVendorRule(trimmed, options.declaredDependencies);
+  if (match) {
+    if (isStaticAppChunk && !['react-dom', 'scheduler', 'swr'].includes(match.pkg)) {
+      return { isVendor: false, skipCategory: null, matchedVendorPackage: null, reason: null };
+    }
+    if (
+      isStaticAppChunk &&
+      /\buse client\b/.test(trimmed) &&
+      !match.strongHit
+    ) {
+      return { isVendor: false, skipCategory: null, matchedVendorPackage: null, reason: null };
+    }
+    return {
+      isVendor: true,
+      skipCategory: 'vendor_dependency',
+      matchedVendorPackage: match.pkg,
+      reason: `Libreria vendor detectada (${match.pkg}, ${match.hits} firmas)`,
+    };
+  }
+
+  return { isVendor: false, skipCategory: null, matchedVendorPackage: null, reason: null };
+}
+
+/**
+ * Clasificador determinista a nivel de archivo (en especial chunks grandes en `.next/server/chunks/`).
+ */
+export function classifyVendorFile(
+  file: Pick<DiscoveredFile, 'relativePath' | 'layer' | 'sizeBytes'>,
+  rawCode: string,
+  declaredDependencies: Set<string>,
+  modules: RawWebpackModuleInfo[] = []
+): VendorClassification {
+  const normalizedPath = file.relativePath.replace(/\\/g, '/');
+  const isChunkFile =
+    normalizedPath.includes('/server/chunks/') ||
+    (normalizedPath.includes('/static/chunks/') && !normalizedPath.includes('/static/chunks/app/'));
+
+  const hasCustomSp =
+    CUSTOM_SP_RE.test(rawCode) || modules.some((m) => m.hasCustomSql);
+  const hasApiRoute =
+    normalizedPath.includes('/app/api/') ||
+    modules.some((m) => m.httpMethods.length > 0) ||
+    /\bNextResponse\b/.test(rawCode);
+
+  if (hasCustomSp || hasApiRoute) {
+    return { isVendor: false, skipCategory: null, matchedVendorPackage: null, reason: null };
+  }
+
+  if (isChunkFile) {
+    const fileVendor = matchVendorRule(rawCode, declaredDependencies);
+    if (fileVendor) {
+      if (file.sizeBytes > VENDOR_LARGE_FILE_BYTES) {
+        return {
+          isVendor: true,
+          skipCategory: 'vendor_dependency',
+          matchedVendorPackage: fileVendor.pkg,
+          reason: `Chunk vendor grande (${Math.round(file.sizeBytes / 1024)} KB, ${fileVendor.pkg}, ${fileVendor.hits} firmas)`,
+        };
+      }
+
+      const realMods = modules.filter((m) => !m.isStub && !m.isShim && !m.reexportTargetId);
+      if (realMods.length === 0) {
+        return {
+          isVendor: true,
+          skipCategory: 'vendor_dependency',
+          matchedVendorPackage: fileVendor.pkg,
+          reason: `Chunk vendor de re-exports/shims (${fileVendor.pkg}, ${fileVendor.hits} firmas)`,
+        };
+      }
+
+      const vendorModsCount = realMods.filter((m) =>
+        classifyVendorModule(m.bodyCode, {
+          filePath: normalizedPath,
+          layer: file.layer,
+          declaredDependencies,
+          storedProcedures: m.storedProcedures,
+          httpMethods: m.httpMethods,
+        }).isVendor
+      ).length;
+
+      if (vendorModsCount === realMods.length || (fileVendor.strongHit && vendorModsCount >= Math.ceil(realMods.length * 0.6))) {
+        return {
+          isVendor: true,
+          skipCategory: 'vendor_dependency',
+          matchedVendorPackage: fileVendor.pkg,
+          reason: `Chunk vendor (${fileVendor.pkg}, ${vendorModsCount}/${realMods.length} modulos vendor, ${fileVendor.hits} firmas)`,
+        };
+      }
+    }
+  }
+
+  return { isVendor: false, skipCategory: null, matchedVendorPackage: null, reason: null };
+}
+
+/**
+ * Desminificacion determinista via Babel AST:
+ * `!0` -> `true`, `!1` -> `false`, `void 0` -> `undefined`,
+ * `(0, f.d_)()` -> `f.d_()`, y separacion segura de SequenceExpression.
+ */
+export async function deminifyCodeDeterministic(rawCode: string): Promise<string> {
+  let ast: ParsedAst;
+  try {
+    ast = parser.parse(rawCode, {
+      sourceType: 'unambiguous',
+      plugins: ['jsx', 'typescript', 'decorators-legacy'],
+    });
+  } catch {
+    return rawCode.trim();
+  }
+
+  traverse(ast, {
+    UnaryExpression(nodePath) {
+      const node = nodePath.node;
+      if (
+        node.operator === '!' &&
+        node.argument.type === 'NumericLiteral' &&
+        (node.argument.value === 0 || node.argument.value === 1)
+      ) {
+        nodePath.replaceWith({
+          type: 'BooleanLiteral',
+          value: node.argument.value === 0,
+        } as never);
+        return;
+      }
+
+      if (
+        node.operator === 'void' &&
+        node.argument.type === 'NumericLiteral' &&
+        node.argument.value === 0
+      ) {
+        nodePath.replaceWith({
+          type: 'Identifier',
+          name: 'undefined',
+        } as never);
+      }
+    },
+
+    CallExpression(nodePath) {
+      const callee = nodePath.node.callee;
+      if (
+        callee.type === 'SequenceExpression' &&
+        callee.expressions.length === 2 &&
+        callee.expressions[0]?.type === 'NumericLiteral' &&
+        callee.expressions[0].value === 0 &&
+        callee.expressions[1]
+      ) {
+        nodePath.node.callee = callee.expressions[1];
+      }
+    },
+
+    ExpressionStatement(nodePath) {
+      const expr = nodePath.node.expression;
+      if (expr.type === 'SequenceExpression' && expr.expressions.length > 1) {
+        const statements = expr.expressions.map((subExpr) => ({
+          type: 'ExpressionStatement' as const,
+          expression: subExpr,
+        }));
+        nodePath.replaceWithMultiple(statements as never[]);
+      }
+    },
+
+    ReturnStatement(nodePath) {
+      const arg = nodePath.node.argument;
+      if (!arg || arg.type !== 'SequenceExpression' || arg.expressions.length <= 1) {
+        return;
+      }
+      const leading = arg.expressions.slice(0, -1).map((subExpr) => ({
+        type: 'ExpressionStatement' as const,
+        expression: subExpr,
+      }));
+      const lastExpr = arg.expressions[arg.expressions.length - 1];
+      if (!lastExpr) return;
+      const returnNode = {
+        type: 'ReturnStatement' as const,
+        argument: lastExpr,
+      };
+      if (nodePath.parentPath.isBlockStatement() || nodePath.parentPath.isProgram()) {
+        nodePath.replaceWithMultiple([...leading, returnNode] as never[]);
+      } else {
+        nodePath.replaceWith({
+          type: 'BlockStatement' as const,
+          body: [...leading, returnNode],
+        } as never);
+      }
+    },
+  });
+
+  const generated = generate(ast.program).code;
+  try {
+    return (await prettier.format(generated, { parser: 'babel' })).trim();
+  } catch {
+    return generated.trim();
+  }
+}
+
+function isRuntimeFilename(fileName: string, layer: AppLayer): boolean {
+  const patterns = layer === 'frontend_react' ? STATIC_RUNTIME_FILENAMES : SERVER_RUNTIME_FILENAMES;
+  return patterns.some((re) => re.test(fileName));
+}
+
+function deriveRouteFromPath(relativePath: string): string | null {
+  const normalized = relativePath.replace(/\\/g, '/');
+  const match = normalized.match(
+    /(?:^|\/)\.next\/server\/(?:app|pages)\/(.*?)(?:\/(?:route|page|layout|loading|error))?\.[cm]?[jt]sx?$/i
+  );
+  if (!match || match[1] === undefined) return null;
+  const clean = match[1]
+    .replace(/\/\([^/]+\)/g, '')
+    .replace(/^\([^/]+\)\/?/, '')
+    .replace(/\/+/g, '/')
+    .replace(/^\/|\/$/g, '');
+  return clean ? `/${clean}` : '/';
+}
+
+function extractWebpackModulesFromObject(
+  modulesObj: { properties: Array<{ type: string; key?: unknown; value?: unknown }> },
+  meta: {
+    sourceFile: string;
+    mirrorPath: string;
+    layer: AppLayer;
+    bundleKind: 'server' | 'client';
+    webpackChunkId: number | string | null;
+    entryModuleId: number | string | null;
+    externalChunkIds: number[];
+  }
+): RawWebpackModuleInfo[] {
+  const result: RawWebpackModuleInfo[] = [];
+
+  for (const prop of modulesObj.properties) {
+    if (prop.type !== 'ObjectProperty') continue;
+    const moduleId = getLiteralModuleId(
+      prop.key as { type: string; value?: unknown; name?: string }
+    );
+    if (moduleId === null) continue;
+
+    const value = prop.value as {
+      type: string;
+      params?: Array<{ type: string; name?: string }>;
+      body?: { type: string; body?: BabelNode[] };
+    };
+    if (value.type !== 'ArrowFunctionExpression' && value.type !== 'FunctionExpression') {
+      continue;
+    }
+
+    const reqParam = value.params?.[2];
+    const requireParamName = reqParam?.type === 'Identifier' ? reqParam.name ?? null : null;
+
+    if (isEmptyStub(value)) {
+      result.push({
+        moduleId,
+        ...meta,
+        requireParamName,
+        isStub: true,
+        isShim: false,
+        requiredPackage: null,
+        reexportTargetId: null,
+        bodyCode: '',
+        exports: [],
+        httpMethods: [],
+        hasCustomSql: false,
+        storedProcedures: [],
+        envVars: [],
+        referencedModuleIds: [],
+      });
+      continue;
+    }
+
+    const shimPkg = extractRequireShim(value);
+    if (shimPkg !== null) {
+      result.push({
+        moduleId,
+        ...meta,
+        requireParamName,
+        isStub: false,
+        isShim: true,
+        requiredPackage: shimPkg,
+        reexportTargetId: null,
+        bodyCode: `module.exports = require(${JSON.stringify(shimPkg)});`,
+        exports: [],
+        httpMethods: [],
+        hasCustomSql: false,
+        storedProcedures: [],
+        envVars: [],
+        referencedModuleIds: [],
+      });
+      continue;
+    }
+
+    const reexportTargetId = extractReexportTargetId(value);
+    const bodyNodes: BabelNode[] =
+      value.body?.type === 'BlockStatement' && Array.isArray(value.body.body)
+        ? value.body.body
+        : value.body
+          ? [value.body as unknown as BabelNode]
+          : [];
+    const bodyCode = bodyNodes.map((n) => generate(n).code).join('\n');
+    const facts = extractModuleQuickFacts(bodyCode, requireParamName);
+
+    result.push({
+      moduleId,
+      ...meta,
+      requireParamName,
+      isStub: false,
+      isShim: false,
+      requiredPackage: null,
+      reexportTargetId,
+      bodyCode,
+      exports: facts.exports,
+      httpMethods: facts.httpMethods,
+      hasCustomSql: facts.hasCustomSql,
+      storedProcedures: facts.storedProcedures,
+      envVars: facts.envVars,
+      referencedModuleIds: reexportTargetId
+        ? [...new Set([...facts.referencedModuleIds, reexportTargetId])]
+        : facts.referencedModuleIds,
+    });
+  }
+
+  return result;
+}
+
+function extractRawWebpackModules(
+  rawCode: string,
+  file: DiscoveredFile
+): RawWebpackModuleInfo[] {
+  let ast: ParsedAst;
+  try {
+    ast = parser.parse(rawCode, {
+      sourceType: 'unambiguous',
+      plugins: ['jsx', 'typescript', 'decorators-legacy'],
+    });
+  } catch {
+    return [];
+  }
+
+  const collected: RawWebpackModuleInfo[] = [];
+
+  // 1. Intentar bundles server (`<obj>.modules = { ... }`)
+  let serverStmts: BabelNode[] = ast.program.body;
+  if (ast.program.body.length === 1) {
+    const first = ast.program.body[0];
+    if (first?.type === 'ExpressionStatement') {
+      let expr: unknown = first.expression;
+      if (expr && typeof expr === 'object' && (expr as { type?: string }).type === 'UnaryExpression') {
+        expr = (expr as { argument?: unknown }).argument;
+      }
+      if (expr && typeof expr === 'object' && (expr as { type?: string }).type === 'CallExpression') {
+        const callee = (expr as { callee?: { type?: string; body?: { type?: string; body?: BabelNode[] } } }).callee;
+        if (
+          callee &&
+          (callee.type === 'ArrowFunctionExpression' || callee.type === 'FunctionExpression') &&
+          callee.body?.type === 'BlockStatement' &&
+          Array.isArray(callee.body.body)
+        ) {
+          serverStmts = callee.body.body;
+        }
+      }
+    }
+  }
+
+  interface ModulesObjectShape {
+    properties: Array<{ type: string; key?: unknown; value?: unknown }>;
+  }
+  let serverModulesObj: ModulesObjectShape | null = null;
+  let serverChunkId: number | string | null = null;
+  let externalChunkIds: number[] = [];
+  let entryModuleId: number | string | null = null;
+
+  for (const stmt of serverStmts) {
+    if (stmt?.type !== 'ExpressionStatement') continue;
+    const expr = stmt.expression;
+    if (expr.type !== 'AssignmentExpression' || expr.left.type !== 'MemberExpression') continue;
+    const prop = expr.left.property;
+    if (prop.type === 'Identifier' && prop.name === 'modules' && expr.right.type === 'ObjectExpression') {
+      serverModulesObj = expr.right as unknown as ModulesObjectShape;
+    } else if (prop.type === 'Identifier' && prop.name === 'id') {
+      const id = getLiteralModuleId(expr.right as { type: string; value?: unknown; name?: string });
+      if (id !== null) serverChunkId = id;
+    }
+  }
+
+  if (serverModulesObj) {
+    traverse(ast, {
+      CallExpression(nodePath) {
+        const callee = nodePath.node.callee;
+        if (
+          callee.type === 'MemberExpression' &&
+          callee.property.type === 'Identifier' &&
+          callee.property.name === 'X' &&
+          nodePath.node.arguments[1]?.type === 'ArrayExpression'
+        ) {
+          const ids: number[] = [];
+          for (const el of nodePath.node.arguments[1].elements) {
+            if (el?.type === 'NumericLiteral') ids.push(el.value);
+          }
+          if (ids.length > 0) externalChunkIds = ids;
+        }
+      },
+      AssignmentExpression(nodePath) {
+        const left = nodePath.node.left;
+        if (
+          left.type === 'MemberExpression' &&
+          left.property.type === 'Identifier' &&
+          left.property.name === 's' &&
+          entryModuleId === null
+        ) {
+          entryModuleId = getLiteralModuleId(
+            nodePath.node.right as { type: string; value?: unknown; name?: string }
+          );
+        }
+      },
+    });
+
+    collected.push(
+      ...extractWebpackModulesFromObject(serverModulesObj, {
+        sourceFile: file.relativePath,
+        mirrorPath: file.mirrorPath,
+        layer: file.layer,
+        bundleKind: 'server',
+        webpackChunkId: serverChunkId,
+        entryModuleId,
+        externalChunkIds,
+      })
+    );
+    return collected;
+  }
+
+  // 2. Intentar bundles cliente `(self.webpackChunk... = ...).push([[ids], { ... }])`
+  traverse(ast, {
+    CallExpression(nodePath) {
+      const callee = nodePath.node.callee;
+      if (
+        callee.type !== 'MemberExpression' ||
+        callee.property.type !== 'Identifier' ||
+        callee.property.name !== 'push'
+      ) {
+        return;
+      }
+      const objCode = generate(callee.object).code;
+      if (!objCode.includes('webpackChunk')) return;
+
+      const arg0 = nodePath.node.arguments[0];
+      if (!arg0 || arg0.type !== 'ArrayExpression') return;
+      const chunkIdsEl = arg0.elements[0];
+      const modulesEl = arg0.elements[1];
+      if (!modulesEl || modulesEl.type !== 'ObjectExpression') return;
+
+      let clientChunkId: number | string | null = null;
+      if (chunkIdsEl?.type === 'ArrayExpression' && chunkIdsEl.elements[0]) {
+        clientChunkId = getLiteralModuleId(
+          chunkIdsEl.elements[0] as { type: string; value?: unknown; name?: string }
+        );
+      }
+
+      collected.push(
+        ...extractWebpackModulesFromObject(modulesEl as unknown as ModulesObjectShape, {
+          sourceFile: file.relativePath,
+          mirrorPath: file.mirrorPath,
+          layer: file.layer,
+          bundleKind: 'client',
+          webpackChunkId: clientChunkId,
+          entryModuleId: null,
+          externalChunkIds: [],
+        })
+      );
+    },
+  });
+
+  return collected;
+}
+
+export function resolveModuleTarget(
+  moduleId: string,
+  moduleMap: GlobalModuleMap,
+  visited: Set<string> = new Set()
+): ResolvedModuleRef {
+  if (visited.has(moduleId)) {
+    return { moduleId, target: moduleId, kind: 'unresolved', exports: [] };
+  }
+  visited.add(moduleId);
+
+  const entry = moduleMap.byId.get(moduleId);
+  if (!entry) {
+    return { moduleId, target: moduleId, kind: 'unresolved', exports: [] };
+  }
+
+  if (entry.requiredPackage) {
+    if (isNodeBuiltin(entry.requiredPackage)) {
+      return {
+        moduleId,
+        target: entry.requiredPackage,
+        kind: 'builtin',
+        exports: [],
+      };
+    }
+    return {
+      moduleId,
+      target: entry.requiredPackage,
+      kind: 'package',
+      exports: [],
+    };
+  }
+
+  if (entry.reexportTargetId) {
+    const resolved = resolveModuleTarget(entry.reexportTargetId, moduleMap, visited);
+    if (resolved.kind !== 'unresolved') {
+      return {
+        moduleId,
+        target: resolved.target,
+        kind: resolved.kind,
+        exports: resolved.exports,
+      };
+    }
+  }
+
+  if (entry.isVendor && entry.matchedVendorPackage) {
+    return {
+      moduleId,
+      target: entry.matchedVendorPackage,
+      kind: 'package',
+      exports: [],
+    };
+  }
+
+  return {
+    moduleId,
+    target: `${entry.layer}/${entry.mirrorPath}`,
+    kind: 'cross_file',
+    exports: entry.exports,
+  };
+}
+
+export function formatResolvedDepAnnotation(ref: ResolvedModuleRef): string {
+  if (ref.kind === 'cross_file' && ref.exports.length > 0) {
+    return `// [dep] ${ref.moduleId} -> ${ref.target} (exports: ${ref.exports.join(', ')})`;
+  }
+  return `// [dep] ${ref.moduleId} -> ${ref.target}`;
+}
+
+async function readDeclaredDependencies(rootDir: string): Promise<{
+  packageJsonPath: string | null;
+  declaredDependencies: string[];
+}> {
+  const candidates = [
+    path.join(rootDir, 'package.json'),
+    path.join(rootDir, '.next', 'standalone', 'package.json'),
+  ];
+  for (const pkgPath of candidates) {
+    if (!(await pathExists(pkgPath))) continue;
+    try {
+      const raw = JSON.parse(await fs.readFile(pkgPath, 'utf-8')) as {
+        dependencies?: Record<string, string>;
+        devDependencies?: Record<string, string>;
+        optionalDependencies?: Record<string, string>;
+      };
+      const names = new Set<string>([
+        ...Object.keys(raw.dependencies ?? {}),
+        ...Object.keys(raw.devDependencies ?? {}),
+        ...Object.keys(raw.optionalDependencies ?? {}),
+      ]);
+      return {
+        packageJsonPath: pkgPath,
+        declaredDependencies: [...names].sort((a, b) => a.localeCompare(b)),
+      };
+    } catch {
+      return { packageJsonPath: pkgPath, declaredDependencies: [] };
+    }
+  }
+  return { packageJsonPath: null, declaredDependencies: [] };
+}
+
+async function collectJsFilesRecursive(
+  baseDir: string,
+  currentDir: string,
+  layer: AppLayer,
+  mirrorPrefix: string,
+  relativePrefix: string,
+  outFiles: DiscoveredFile[],
+  skippedRuntime: SkippedFileEntry[]
+): Promise<void> {
+  if (!(await pathExists(currentDir))) return;
+  const entries = await fs.readdir(currentDir, { withFileTypes: true });
+  for (const entry of entries) {
+    const fullPath = path.join(currentDir, entry.name);
+    if (entry.isDirectory()) {
+      if (IGNORED_DIRS.has(entry.name)) continue;
+      await collectJsFilesRecursive(
+        baseDir,
+        fullPath,
+        layer,
+        mirrorPrefix,
+        relativePrefix,
+        outFiles,
+        skippedRuntime
+      );
+      continue;
+    }
+
+    if (!entry.name.endsWith('.js') && !entry.name.endsWith('.mjs') && !entry.name.endsWith('.cjs')) {
+      continue;
+    }
+    if (entry.name.endsWith('.nft.json') || entry.name.startsWith('.env')) {
+      continue;
+    }
+
+    const stat = await fs.stat(fullPath);
+    const subRel = path.relative(baseDir, fullPath).replace(/\\/g, '/');
+    const relativePath = `${relativePrefix}/${subRel}`.replace(/\/+/g, '/');
+    const mirrorPath = `${mirrorPrefix}/${subRel}`.replace(/\/+/g, '/');
+
+    if (isRuntimeFilename(entry.name, layer)) {
+      skippedRuntime.push({
+        relativePath,
+        layer,
+        sizeBytes: stat.size,
+        skipCategory: 'framework_runtime',
+        matchedVendorPackage: 'next',
+        reason: `Archivo runtime conocido ignorado (${entry.name})`,
+      });
+      continue;
+    }
+
+    outFiles.push({
+      absolutePath: fullPath,
+      relativePath,
+      mirrorPath,
+      layer,
+      sizeBytes: stat.size,
+      fileName: entry.name,
+    });
+  }
+}
+
+export async function resolveProjectRoot(
+  targetArg: string,
+  inputDir: string,
+  cwd: string = process.cwd()
+): Promise<string> {
+  if (path.isAbsolute(targetArg)) {
+    return path.normalize(targetArg);
+  }
+
+  const cleanInput = inputDir
+    .replace(/\\/g, '/')
+    .replace(/^\.\//, '')
+    .replace(/\/+$/, '');
+  const cleanArg = targetArg
+    .replace(/\\/g, '/')
+    .replace(/^\.\//, '')
+    .replace(/\/+$/, '');
+
+  if (cleanInput && (cleanArg === cleanInput || cleanArg.startsWith(`${cleanInput}/`))) {
+    return path.resolve(cwd, cleanArg);
+  }
+
+  const directCandidate = path.resolve(cwd, cleanArg);
+  if (await pathExists(directCandidate)) {
+    return directCandidate;
+  }
+
+  return path.resolve(cwd, cleanInput || 'input', cleanArg);
+}
+
+export async function discoverNextProject(
+  rootInput: string,
+  options?: { projectName?: string; inputDir?: string; cwd?: string }
+): Promise<DiscoveredProject> {
+  const cwd = options?.cwd ?? process.cwd();
+  const rootDir = await resolveProjectRoot(rootInput, options?.inputDir ?? 'input', cwd);
+  const projectName = options?.projectName || path.basename(rootDir) || 'epay';
+
+  const { packageJsonPath, declaredDependencies } = await readDeclaredDependencies(rootDir);
+
+  let nextDir = path.join(rootDir, '.next');
+  const standaloneNext = path.join(rootDir, '.next', 'standalone', '.next');
+  const rootServerExists = await pathExists(path.join(nextDir, 'server'));
+  const standaloneServerExists = await pathExists(path.join(standaloneNext, 'server'));
+
+  const serverNextDir = rootServerExists ? nextDir : standaloneServerExists ? standaloneNext : nextDir;
+  const staticNextDir = (await pathExists(path.join(nextDir, 'static')))
+    ? nextDir
+    : standaloneNext;
+
+  const files: DiscoveredFile[] = [];
+  const skippedRuntimeFiles: SkippedFileEntry[] = [];
+
+  await collectJsFilesRecursive(
+    path.join(serverNextDir, 'server', 'app'),
+    path.join(serverNextDir, 'server', 'app'),
+    'backend_nextjs',
+    'app',
+    '.next/server/app',
+    files,
+    skippedRuntimeFiles
+  );
+  await collectJsFilesRecursive(
+    path.join(serverNextDir, 'server', 'pages'),
+    path.join(serverNextDir, 'server', 'pages'),
+    'backend_nextjs',
+    'pages',
+    '.next/server/pages',
+    files,
+    skippedRuntimeFiles
+  );
+  await collectJsFilesRecursive(
+    path.join(serverNextDir, 'server', 'chunks'),
+    path.join(serverNextDir, 'server', 'chunks'),
+    'shared',
+    'chunks',
+    '.next/server/chunks',
+    files,
+    skippedRuntimeFiles
+  );
+  await collectJsFilesRecursive(
+    path.join(staticNextDir, 'static', 'chunks'),
+    path.join(staticNextDir, 'static', 'chunks'),
+    'frontend_react',
+    'chunks',
+    '.next/static/chunks',
+    files,
+    skippedRuntimeFiles
+  );
+
+  // Orden determinista
+  files.sort((a, b) => a.relativePath.localeCompare(b.relativePath));
+  skippedRuntimeFiles.sort((a, b) => a.relativePath.localeCompare(b.relativePath));
+
+  return {
+    rootDir,
+    nextDir: serverNextDir,
+    projectName,
+    packageJsonPath,
+    declaredDependencies,
+    files,
+    skippedRuntimeFiles,
+  };
+}
+
+export class ProjectScannerService {
+  private readonly metadataExtractor: AstMetadataExtractor;
+
+  constructor(metadataExtractor?: AstMetadataExtractor) {
+    this.metadataExtractor = metadataExtractor ?? new AstMetadataExtractor();
+  }
+
+  /**
+   * Construye el mapa global de modulos Webpack (server + client) y clasifica vendor/runtime/stubs.
+   */
+  buildGlobalModuleMap(
+    parsedFiles: Array<{
+      file: DiscoveredFile;
+      rawCode: string;
+      modules: RawWebpackModuleInfo[];
+    }>,
+    declaredDependencies: Set<string>
+  ): GlobalModuleMap {
+    const entries = new Map<string, GlobalModuleEntry[]>();
+    const byId = new Map<string, GlobalModuleEntry>();
+
+    for (const item of parsedFiles) {
+      const fileVendor = classifyVendorFile(
+        item.file,
+        item.rawCode,
+        declaredDependencies,
+        item.modules
+      );
+
+      for (const mod of item.modules) {
+        let isVendor = false;
+        let matchedVendorPackage: string | null = null;
+        let skipCategory: SkipCategory | null = null;
+
+        if (mod.isStub) {
+          skipCategory = 'trivial_stub';
+        } else if (mod.isShim) {
+          skipCategory = 'framework_runtime';
+        } else if (fileVendor.isVendor) {
+          isVendor = true;
+          matchedVendorPackage = fileVendor.matchedVendorPackage;
+          skipCategory = 'vendor_dependency';
+        } else if (!mod.reexportTargetId) {
+          const modClass = classifyVendorModule(mod.bodyCode, {
+            filePath: item.file.relativePath,
+            layer: item.file.layer,
+            declaredDependencies,
+            storedProcedures: mod.storedProcedures,
+            httpMethods: mod.httpMethods,
+          });
+          isVendor = modClass.isVendor;
+          matchedVendorPackage = modClass.matchedVendorPackage;
+          skipCategory = modClass.skipCategory;
+        }
+
+        const entry: GlobalModuleEntry = {
+          moduleId: mod.moduleId,
+          sourceFile: item.file.relativePath,
+          mirrorPath: item.file.mirrorPath,
+          layer: item.file.layer,
+          reexportTargetId: mod.reexportTargetId,
+          requiredPackage: mod.requiredPackage,
+          exports: mod.exports,
+          hasCustomSql: mod.hasCustomSql,
+          storedProcedures: mod.storedProcedures,
+          codeLength: mod.bodyCode.length,
+          isVendor,
+          matchedVendorPackage,
+          skipCategory,
+        };
+
+        const list = entries.get(mod.moduleId) ?? [];
+        list.push(entry);
+        entries.set(mod.moduleId, list);
+
+        // Priorizar modulos con paquete requerido, negocios reales o re-export definidos
+        const prev = byId.get(mod.moduleId);
+        if (
+          !prev ||
+          (!prev.requiredPackage && entry.requiredPackage) ||
+          (prev.skipCategory !== null && entry.skipCategory === null)
+        ) {
+          byId.set(mod.moduleId, entry);
+        }
+      }
+    }
+
+    return { entries, byId, declaredDependencies };
+  }
+
+  /**
+   * Escanea el proyecto completo en modo lectura (sin escribir archivos ni tocar PG/RabbitMQ/Ollama).
+   */
+  async scanProject(
+    rootInput: string,
+    options?: {
+      projectName?: string;
+      inputDir?: string;
+      cwd?: string;
+      maxChunkChars?: number;
+      skipDocs?: boolean;
+    }
+  ): Promise<ProjectScanResult> {
+    const project = await discoverNextProject(rootInput, options);
+    const declaredDepsSet = new Set(project.declaredDependencies);
+    const maxChunkChars = options?.maxChunkChars ?? 2000;
+
+    // Fase 1: leer y extraer modulos Webpack de todos los archivos
+    const loadedFiles: Array<{
+      file: DiscoveredFile;
+      rawCode: string;
+      modules: RawWebpackModuleInfo[];
+    }> = [];
+
+    for (const file of project.files) {
+      const rawCode = await fs.readFile(file.absolutePath, 'utf-8');
+      const modules = extractRawWebpackModules(rawCode, file);
+      loadedFiles.push({ file, rawCode, modules });
+    }
+
+    // Fase 2: indice global de modulos + clasificacion cruzada
+    const moduleMap = this.buildGlobalModuleMap(loadedFiles, declaredDepsSet);
+
+    const recoveredFiles: RecoveredFileEntry[] = [];
+    const skippedFiles: SkippedFileEntry[] = [...project.skippedRuntimeFiles];
+    let skippedStubModules = 0;
+    let skippedShimModules = 0;
+    let totalBusinessModules = 0;
+    let estimatedBusinessChunks = 0;
+
+    // Fase 3: recuperacion determinista para archivos no vendor / no runtime
+    for (const item of loadedFiles) {
+      const fileVendor = classifyVendorFile(
+        item.file,
+        item.rawCode,
+        declaredDepsSet,
+        item.modules
+      );
+
+      if (fileVendor.isVendor) {
+        skippedFiles.push({
+          relativePath: item.file.relativePath,
+          layer: item.file.layer,
+          sizeBytes: item.file.sizeBytes,
+          skipCategory: 'vendor_dependency',
+          matchedVendorPackage: fileVendor.matchedVendorPackage,
+          reason: fileVendor.reason ?? 'Archivo clasificado como vendor',
+        });
+        continue;
+      }
+
+      if (item.modules.length > 0) {
+        const businessSections: RecoveredModuleSection[] = [];
+        const fileRefsMap = new Map<string, ResolvedModuleRef>();
+        const fileExports = new Set<string>();
+        const fileMethods = new Set<string>();
+        const fileSps = new Set<string>();
+        const fileEnv = new Set<string>();
+        const externalChunkIds = new Set<number>();
+
+        for (const mod of item.modules) {
+          for (const cid of mod.externalChunkIds) externalChunkIds.add(cid);
+          if (mod.isStub) {
+            skippedStubModules += 1;
+            continue;
+          }
+          if (mod.isShim) {
+            skippedShimModules += 1;
+            continue;
+          }
+          if (mod.reexportTargetId) {
+            skippedShimModules += 1;
+            continue;
+          }
+
+          const modClass = classifyVendorModule(mod.bodyCode, {
+            filePath: item.file.relativePath,
+            layer: item.file.layer,
+            declaredDependencies: declaredDepsSet,
+            storedProcedures: mod.storedProcedures,
+            httpMethods: mod.httpMethods,
+          });
+
+          if (modClass.skipCategory === 'trivial_stub') {
+            skippedStubModules += 1;
+            continue;
+          }
+          if (modClass.isVendor || modClass.skipCategory === 'framework_runtime') {
+            continue;
+          }
+
+          const resolvedRefs = this.resolveModuleRefsForList(
+            mod.referencedModuleIds,
+            moduleMap,
+            item.file.relativePath
+          );
+          for (const ref of resolvedRefs) {
+            fileRefsMap.set(`${ref.moduleId}:${ref.target}`, ref);
+          }
+
+          const deminifiedCode = await deminifyCodeDeterministic(mod.bodyCode);
+          const isEntry =
+            mod.entryModuleId !== null && mod.moduleId === String(mod.entryModuleId);
+          for (const e of mod.exports) fileExports.add(e);
+          for (const m of mod.httpMethods) fileMethods.add(m);
+          for (const sp of mod.storedProcedures) fileSps.add(sp);
+          for (const ev of mod.envVars) fileEnv.add(ev);
+
+          businessSections.push({
+            moduleId: mod.moduleId,
+            isEntry,
+            deminifiedCode,
+            exports: mod.exports,
+            httpMethods: mod.httpMethods,
+            storedProcedures: mod.storedProcedures,
+            envVars: mod.envVars,
+            resolvedRefs,
+          });
+        }
+
+        if (businessSections.length === 0) {
+          skippedFiles.push({
+            relativePath: item.file.relativePath,
+            layer: item.file.layer,
+            sizeBytes: item.file.sizeBytes,
+            skipCategory: 'framework_runtime',
+            matchedVendorPackage: 'next',
+            reason: 'Solo contiene shims, stubs o boilerplate runtime de Next.js',
+          });
+          continue;
+        }
+
+        totalBusinessModules += businessSections.length;
+        const resolvedRefs = [...fileRefsMap.values()].sort((a, b) =>
+          a.moduleId.localeCompare(b.moduleId, undefined, { numeric: true })
+        );
+        const route = deriveRouteFromPath(item.file.relativePath);
+        const routes = route ? [route] : [];
+        const sortedExports = [...fileExports].sort((a, b) => a.localeCompare(b));
+        const sortedMethods = [...fileMethods].sort((a, b) => a.localeCompare(b));
+        const sortedSps = [...fileSps].sort((a, b) => a.localeCompare(b));
+        const sortedEnv = [...fileEnv].sort((a, b) => a.localeCompare(b));
+        const sortedExtChunks = [...externalChunkIds].sort((a, b) => a - b);
+
+        const headerLines = buildRecoveredHeaderLines({
+          projectName: project.projectName,
+          relativePath: item.file.relativePath,
+          layer: item.file.layer,
+          moduleIds: businessSections.map((s) => s.moduleId),
+          httpMethods: sortedMethods,
+          storedProcedures: sortedSps,
+          exports: sortedExports,
+          envVars: sortedEnv,
+          externalChunkIds: sortedExtChunks,
+          resolvedRefs,
+        });
+
+        const bodyBlocks = businessSections.map((sec) => {
+          const label = sec.isEntry
+            ? `// === Modulo entry_${sec.moduleId} ===`
+            : `// === Modulo mod_${sec.moduleId} ===`;
+          const secDeps = sec.resolvedRefs
+            .filter((r) => r.kind === 'package' || r.kind === 'cross_file')
+            .map(formatResolvedDepAnnotation);
+          return [label, ...secDeps, sec.deminifiedCode].join('\n');
+        });
+
+        const recoveredCode = `${headerLines.join('\n')}\n\n${bodyBlocks.join('\n\n')}\n`;
+        const estChunks = Math.max(
+          1,
+          businessSections.reduce(
+            (sum, sec) => sum + Math.max(1, Math.ceil(sec.deminifiedCode.length / maxChunkChars)),
+            0
+          )
+        );
+        estimatedBusinessChunks += estChunks;
+
+        const hasTryCatch = businessSections.some((s) => /\btry\s*\{/.test(s.deminifiedCode));
+        const isShortSpWrapper =
+          sortedSps.length === 1 &&
+          !hasTryCatch &&
+          sortedMethods.length < 2 &&
+          businessSections.reduce((n, s) => n + s.deminifiedCode.length, 0) <= 550;
+        const isComplexNightly =
+          !isShortSpWrapper &&
+          (sortedSps.length >= 2 ||
+            (sortedSps.length > 0 && hasTryCatch) ||
+            sortedMethods.length >= 2 ||
+            estimateTokens(bodyBlocks.join('\n')) >= 350);
+
+        const outputRelativePath = `recovered/${item.file.layer}/${item.file.mirrorPath}`;
+        recoveredFiles.push({
+          absolutePath: item.file.absolutePath,
+          relativePath: item.file.relativePath,
+          mirrorPath: item.file.mirrorPath,
+          outputRelativePath,
+          layer: item.file.layer,
+          sizeBytes: item.file.sizeBytes,
+          contentSha256: createHash('sha256').update(item.rawCode, 'utf-8').digest('hex'),
+          moduleIds: businessSections.map((s) => s.moduleId),
+          httpMethods: sortedMethods,
+          routes,
+          storedProcedures: sortedSps,
+          envVars: sortedEnv,
+          exports: sortedExports,
+          externalChunkIds: sortedExtChunks,
+          resolvedRefs,
+          recoveredCode,
+          sections: businessSections,
+          estTokens: estimateTokens(bodyBlocks.join('\n')),
+          estimatedBusinessChunks: estChunks,
+          hasTryCatch,
+          isComplexNightly,
+          isShortSpWrapper,
+        });
+      } else {
+        // Archivo JS normal (no Webpack IIFE ni push)
+        const fileClass = classifyVendorModule(item.rawCode, {
+          filePath: item.file.relativePath,
+          layer: item.file.layer,
+          declaredDependencies: declaredDepsSet,
+        });
+        if (fileClass.skipCategory !== null) {
+          skippedFiles.push({
+            relativePath: item.file.relativePath,
+            layer: item.file.layer,
+            sizeBytes: item.file.sizeBytes,
+            skipCategory: fileClass.skipCategory,
+            matchedVendorPackage: fileClass.matchedVendorPackage,
+            reason: fileClass.reason ?? 'Archivo omitido',
+          });
+          continue;
+        }
+
+        const facts = this.metadataExtractor.extract(item.rawCode, {
+          filePath: item.file.relativePath,
+          layer: item.file.layer,
+        });
+        const deminifiedCode = await deminifyCodeDeterministic(item.rawCode);
+        const headerLines = buildRecoveredHeaderLines({
+          projectName: project.projectName,
+          relativePath: item.file.relativePath,
+          layer: item.file.layer,
+          moduleIds: [],
+          httpMethods: facts.astHttpMethods,
+          storedProcedures: facts.astSqlArtifacts.storedProcedures,
+          exports: facts.astExports,
+          envVars: facts.astLiterals.envVars,
+          externalChunkIds: [],
+          resolvedRefs: [],
+        });
+        const recoveredCode = `${headerLines.join('\n')}\n\n${deminifiedCode}\n`;
+        const estChunks = Math.max(1, Math.ceil(deminifiedCode.length / maxChunkChars));
+        estimatedBusinessChunks += estChunks;
+        totalBusinessModules += 1;
+
+        const isShortSpWrapper =
+          facts.astSqlArtifacts.storedProcedures.length === 1 &&
+          !facts.astMetadata.hasTryCatch &&
+          facts.astHttpMethods.length < 2 &&
+          deminifiedCode.length <= 550;
+        const isComplexNightly =
+          !isShortSpWrapper &&
+          (facts.astSqlArtifacts.storedProcedures.length >= 2 ||
+            (facts.astSqlArtifacts.usesMssql && facts.astMetadata.hasTryCatch) ||
+            facts.astHttpMethods.length >= 2 ||
+            facts.astMetadata.tokenEstimate >= 350);
+
+        recoveredFiles.push({
+          absolutePath: item.file.absolutePath,
+          relativePath: item.file.relativePath,
+          mirrorPath: item.file.mirrorPath,
+          outputRelativePath: `recovered/${item.file.layer}/${item.file.mirrorPath}`,
+          layer: item.file.layer,
+          sizeBytes: item.file.sizeBytes,
+          contentSha256: createHash('sha256').update(item.rawCode, 'utf-8').digest('hex'),
+          moduleIds: [],
+          httpMethods: facts.astHttpMethods,
+          routes: facts.astRoutes,
+          storedProcedures: facts.astSqlArtifacts.storedProcedures,
+          envVars: facts.astLiterals.envVars,
+          exports: facts.astExports,
+          externalChunkIds: [],
+          resolvedRefs: [],
+          recoveredCode,
+          sections: [
+            {
+              moduleId: 'full_module',
+              isEntry: true,
+              deminifiedCode,
+              exports: facts.astExports,
+              httpMethods: facts.astHttpMethods,
+              storedProcedures: facts.astSqlArtifacts.storedProcedures,
+              envVars: facts.astLiterals.envVars,
+              resolvedRefs: [],
+            },
+          ],
+          estTokens: facts.astMetadata.tokenEstimate,
+          estimatedBusinessChunks: estChunks,
+          hasTryCatch: facts.astMetadata.hasTryCatch,
+          isComplexNightly,
+          isShortSpWrapper,
+        });
+      }
+    }
+
+    const allSps = new Set<string>();
+    const allEnv = new Set<string>();
+    for (const rf of recoveredFiles) {
+      for (const sp of rf.storedProcedures) allSps.add(sp);
+      for (const ev of rf.envVars) allEnv.add(ev);
+    }
+
+    const skippedVendorFiles = skippedFiles.filter((s) => s.skipCategory === 'vendor_dependency').length;
+    const skippedRuntimeFilesCount = skippedFiles.filter((s) => s.skipCategory === 'framework_runtime').length;
+
+    const apiRoutesCount = recoveredFiles.filter((f) => f.layer === 'backend_nextjs').length;
+    const sharedChunksCount = recoveredFiles.filter((f) => f.layer === 'shared').length;
+    const frontendChunksCount = recoveredFiles.filter((f) => f.layer === 'frontend_react').length;
+
+    const summary: ProjectScanSummary = {
+      totalFilesDiscovered: project.files.length + project.skippedRuntimeFiles.length,
+      businessFiles: recoveredFiles.length,
+      skippedVendorFiles,
+      skippedRuntimeFiles: skippedRuntimeFilesCount,
+      skippedStubModules,
+      skippedShimModules,
+      totalBusinessModules,
+      estimatedBusinessChunks,
+      apiRoutesCount,
+      sharedChunksCount,
+      frontendChunksCount,
+      uniqueStoredProcedures: [...allSps].sort((a, b) => a.localeCompare(b)),
+      uniqueEnvVars: [...allEnv].sort((a, b) => a.localeCompare(b)),
+    };
+
+    const nightlyChunks = recoveredFiles
+      .filter((f) => f.isComplexNightly)
+      .reduce((acc, f) => acc + f.estimatedBusinessChunks, 0);
+    const fastOnlyChunks = Math.max(0, estimatedBusinessChunks - nightlyChunks);
+    const docsChunks = options?.skipDocs ? 0 : estimatedBusinessChunks;
+
+    const etaEstimate: ProjectEtaEstimate = {
+      fastOnlyChunks,
+      docsChunks,
+      nightlyChunks,
+      fastOnlySeconds: Math.round(
+        3 + fastOnlyChunks * 0.2 + fastOnlyChunks * 45.24 + (options?.skipDocs ? 0 : fastOnlyChunks * 78.75)
+      ),
+      includeNightlySeconds: Math.round(
+        3 +
+          estimatedBusinessChunks * 0.2 +
+          fastOnlyChunks * 45.24 +
+          nightlyChunks * 179.75 +
+          docsChunks * 78.75
+      ),
+    };
+
+    const projectIndex: ProjectIndexJson = {
+      version: '2.1.0',
+      projectName: project.projectName,
+      generatedAt: new Date().toISOString(),
+      rootDir: project.rootDir,
+      declaredDependencies: project.declaredDependencies,
+      summary,
+      etaEstimate,
+      apiRoutes: recoveredFiles
+        .filter((f) => f.layer === 'backend_nextjs')
+        .map((f) => ({
+          route: f.routes[0] ?? f.mirrorPath,
+          relativePath: f.relativePath,
+          recoveredFile: f.outputRelativePath,
+          httpMethods: f.httpMethods,
+          storedProcedures: f.storedProcedures,
+          exports: f.exports,
+          externalChunkIds: f.externalChunkIds,
+          resolvedRefs: f.resolvedRefs
+            .filter((r) => r.kind === 'package' || r.kind === 'cross_file')
+            .map((r) => `${r.moduleId} -> ${r.target}`),
+        })),
+      sharedChunks: recoveredFiles
+        .filter((f) => f.layer === 'shared')
+        .map((f) => ({
+          relativePath: f.relativePath,
+          recoveredFile: f.outputRelativePath,
+          moduleIds: f.moduleIds,
+          storedProcedures: f.storedProcedures,
+          exports: f.exports,
+          resolvedRefs: f.resolvedRefs
+            .filter((r) => r.kind === 'package' || r.kind === 'cross_file')
+            .map((r) => `${r.moduleId} -> ${r.target}`),
+        })),
+      frontendChunks: recoveredFiles
+        .filter((f) => f.layer === 'frontend_react')
+        .map((f) => ({
+          relativePath: f.relativePath,
+          recoveredFile: f.outputRelativePath,
+          moduleIds: f.moduleIds,
+          exports: f.exports,
+          resolvedRefs: f.resolvedRefs
+            .filter((r) => r.kind === 'package' || r.kind === 'cross_file')
+            .map((r) => `${r.moduleId} -> ${r.target}`),
+        })),
+      skippedFiles,
+      moduleMap: [...moduleMap.byId.values()]
+        .filter((e) => e.skipCategory !== 'trivial_stub')
+        .map((e) => {
+          const resolved = resolveModuleTarget(e.moduleId, moduleMap);
+          return {
+            moduleId: e.moduleId,
+            resolvedTarget: resolved.kind === 'unresolved' ? null : resolved.target,
+            sourceFile: e.sourceFile,
+            layer: e.layer,
+            exports: e.exports,
+            skipCategory: e.skipCategory,
+          };
+        })
+        .sort((a, b) => a.moduleId.localeCompare(b.moduleId, undefined, { numeric: true })),
+    };
+
+    const projectMapMarkdown = buildProjectMapMarkdown(projectIndex);
+
+    return {
+      project,
+      moduleMap,
+      recoveredFiles,
+      skippedFiles,
+      summary,
+      etaEstimate,
+      projectIndex,
+      projectMapMarkdown,
+    };
+  }
+
+  /**
+   * Resuelve referencias `c(moduleId)` de un archivo o chunk contra el mapa global.
+   */
+  resolveModuleRefsForList(
+    moduleIds: string[],
+    moduleMap: GlobalModuleMap,
+    currentFilePath: string
+  ): ResolvedModuleRef[] {
+    const out: ResolvedModuleRef[] = [];
+    for (const id of moduleIds) {
+      const entry = moduleMap.byId.get(id);
+      if (entry && entry.sourceFile === currentFilePath && !entry.requiredPackage && !entry.reexportTargetId) {
+        continue;
+      }
+      const resolved = resolveModuleTarget(id, moduleMap);
+      if (resolved.kind === 'package' || resolved.kind === 'cross_file' || resolved.kind === 'builtin') {
+        out.push(resolved);
+      }
+    }
+    return out;
+  }
+
+  /**
+   * Extrae anotaciones `// [dep] ...` para un chunk de codigo ya parseado (usado por `auto.ts`).
+   */
+  resolveRefsForCodeSnippet(
+    code: string,
+    moduleMap: GlobalModuleMap,
+    currentFilePath: string
+  ): string[] {
+    const foundIds = new Set<string>();
+    for (const m of code.matchAll(/\b[a-zA-Z_$][\w$]*\(\s*['"]?(\d{2,})['"]?\s*\)/g)) {
+      if (m[1]) foundIds.add(m[1]);
+    }
+    return this.resolveModuleRefsForList([...foundIds], moduleMap, currentFilePath)
+      .filter((r) => r.kind === 'package' || r.kind === 'cross_file')
+      .map((r) =>
+        r.kind === 'cross_file' && r.exports.length > 0
+          ? `${r.moduleId} -> ${r.target} (exports: ${r.exports.join(', ')})`
+          : `${r.moduleId} -> ${r.target}`
+      );
+  }
+
+  /**
+   * Escribe `output/<project>/recovered/`, `PROJECT_MAP.md` y `project_index.json`.
+   */
+  async writeRecoveredArtifacts(
+    scanResult: ProjectScanResult,
+    outputRoot: string
+  ): Promise<{ projectOutDir: string; writtenFiles: number }> {
+    const projectOutDir = path.resolve(process.cwd(), outputRoot, scanResult.project.projectName);
+    await fs.mkdir(projectOutDir, { recursive: true });
+
+    let writtenFiles = 0;
+    for (const rf of scanResult.recoveredFiles) {
+      const targetPath = path.join(projectOutDir, rf.outputRelativePath);
+      await fs.mkdir(path.dirname(targetPath), { recursive: true });
+      await fs.writeFile(targetPath, rf.recoveredCode, 'utf-8');
+      writtenFiles += 1;
+    }
+
+    await fs.writeFile(
+      path.join(projectOutDir, 'PROJECT_MAP.md'),
+      scanResult.projectMapMarkdown,
+      'utf-8'
+    );
+    await fs.writeFile(
+      path.join(projectOutDir, 'project_index.json'),
+      JSON.stringify(scanResult.projectIndex, null, 2),
+      'utf-8'
+    );
+
+    return { projectOutDir, writtenFiles };
+  }
+}
+
+function buildRecoveredHeaderLines(params: {
+  projectName: string;
+  relativePath: string;
+  layer: AppLayer;
+  moduleIds: string[];
+  httpMethods: string[];
+  storedProcedures: string[];
+  exports: string[];
+  envVars: string[];
+  externalChunkIds: number[];
+  resolvedRefs: ResolvedModuleRef[];
+}): string[] {
+  const lines: string[] = [
+    `// Recuperado deterministamente (v2.1.0 sin LLM) | proyecto=${params.projectName} | origen=${params.relativePath}`,
+    `// Capa=${params.layer} | modulos=[${params.moduleIds.join(', ')}] | externalChunks=[${params.externalChunkIds.join(', ')}]`,
+  ];
+
+  const metaParts: string[] = [];
+  if (params.httpMethods.length > 0) metaParts.push(`httpMethods=[${params.httpMethods.join(', ')}]`);
+  if (params.storedProcedures.length > 0) metaParts.push(`storedProcedures=[${params.storedProcedures.join(', ')}]`);
+  if (params.exports.length > 0) metaParts.push(`exports=[${params.exports.join(', ')}]`);
+  if (params.envVars.length > 0) metaParts.push(`envVars=[${params.envVars.join(', ')}]`);
+  if (metaParts.length > 0) {
+    lines.push(`// ${metaParts.join(' | ')}`);
+  }
+
+  for (const ref of params.resolvedRefs) {
+    if (ref.kind === 'package' || ref.kind === 'cross_file') {
+      lines.push(formatResolvedDepAnnotation(ref));
+    }
+  }
+
+  return lines;
+}
+
+function formatDuration(seconds: number): string {
+  if (seconds < 60) return `${seconds}s`;
+  const mins = Math.round(seconds / 60);
+  if (mins < 60) return `~${mins} min`;
+  const hrs = Math.floor(mins / 60);
+  const rem = mins % 60;
+  return `~${hrs}h ${rem}m`;
+}
+
+export function buildProjectMapMarkdown(index: ProjectIndexJson): string {
+  const s = index.summary;
+  const lines: string[] = [
+    `# PROJECT_MAP — \`${index.projectName}\` (v${index.version})`,
+    '',
+    `> Generado deterministamente (sin LLM) el ${index.generatedAt}.`,
+    `> Origen: \`${index.rootDir}\``,
+    '',
+    '## Resumen Ejecutivo',
+    '',
+    '| Métrica | Valor |',
+    '| --- | ---: |',
+    `| Archivos JS descubiertos | ${s.totalFilesDiscovered} |`,
+    `| Archivos de negocio recuperados (\`recovered/\`) | ${s.businessFiles} |`,
+    `| API routes / backend (\`backend_nextjs\`) | ${s.apiRoutesCount} |`,
+    `| Chunks compartidos propios (\`shared\`) | ${s.sharedChunksCount} |`,
+    `| Chunks cliente React (\`frontend_react\`) | ${s.frontendChunksCount} |`,
+    `| Omitidos por \`vendor_dependency\` | ${s.skippedVendorFiles} |`,
+    `| Omitidos por \`framework_runtime\` | ${s.skippedRuntimeFiles} |`,
+    `| Shims omitidos (módulos internos) | ${s.skippedShimModules} |`,
+    `| Stubs triviales omitidos (\`trivial_stub\`) | ${s.skippedStubModules} |`,
+    `| Chunks de negocio estimados para LLM | ${s.estimatedBusinessChunks} |`,
+    `| Stored Procedures únicos (\`usp_*\`) | ${s.uniqueStoredProcedures.length} |`,
+    `| Variables \`process.env.*\` descubiertas | ${s.uniqueEnvVars.length} |`,
+    '',
+    '## Estimación de Tiempo LLM',
+    '',
+    '| Modo | Chunks `1.5b` | Chunks `7b` | Docs `granite4` | ETA aproximada |',
+    '| --- | ---: | ---: | ---: | --- |',
+    `| \`--fast-only\` | ${index.etaEstimate.fastOnlyChunks} | 0 (pendientes) | ${index.etaEstimate.docsChunks} | ${formatDuration(index.etaEstimate.fastOnlySeconds)} |`,
+    `| \`--include-nightly\` | ${index.etaEstimate.fastOnlyChunks} | ${index.etaEstimate.nightlyChunks} | ${index.etaEstimate.docsChunks} | ${formatDuration(index.etaEstimate.includeNightlySeconds)} |`,
+    '',
+    '## API Routes / Backend (`backend_nextjs`)',
+    '',
+  ];
+
+  if (index.apiRoutes.length === 0) {
+    lines.push('_No se detectaron rutas backend._');
+  } else {
+    lines.push('| Ruta | Métodos HTTP | Stored Procedures (`usp_*`) | Archivo recuperado |');
+    lines.push('| --- | --- | --- | --- |');
+    for (const r of index.apiRoutes) {
+      lines.push(
+        `| \`${r.route}\` | ${r.httpMethods.join(', ') || '-'} | ${r.storedProcedures.map((sp) => `\`${sp}\``).join(', ') || '-'} | \`${r.recoveredFile}\` |`
+      );
+    }
+  }
+
+  lines.push('', '## Chunks Compartidos Propios (`shared`)', '');
+  if (index.sharedChunks.length === 0) {
+    lines.push('_No se detectaron chunks compartidos propios._');
+  } else {
+    lines.push('| Chunk | Módulos | Stored Procedures | Exports | Archivo recuperado |');
+    lines.push('| --- | --- | --- | --- | --- |');
+    for (const c of index.sharedChunks) {
+      lines.push(
+        `| \`${c.relativePath}\` | ${c.moduleIds.join(', ') || '-'} | ${c.storedProcedures.map((sp) => `\`${sp}\``).join(', ') || '-'} | ${c.exports.join(', ') || '-'} | \`${c.recoveredFile}\` |`
+      );
+    }
+  }
+
+  lines.push('', '## Chunks Cliente React (`frontend_react`)', '');
+  if (index.frontendChunks.length === 0) {
+    lines.push('_No se detectaron chunks cliente React._');
+  } else {
+    lines.push('| Chunk | Módulos | Exports | Archivo recuperado |');
+    lines.push('| --- | --- | --- | --- |');
+    for (const f of index.frontendChunks) {
+      lines.push(
+        `| \`${f.relativePath}\` | ${f.moduleIds.join(', ') || '-'} | ${f.exports.join(', ') || '-'} | \`${f.recoveredFile}\` |`
+      );
+    }
+  }
+
+  lines.push('', '## Variables de Entorno (`process.env.*`)', '');
+  if (index.summary.uniqueEnvVars.length === 0) {
+    lines.push('_Ninguna detectada._');
+  } else {
+    lines.push(index.summary.uniqueEnvVars.map((v) => `- \`${v}\``).join('\n'));
+  }
+
+  lines.push('', '## Archivos Omitidos (`vendor_dependency` / `framework_runtime` / `trivial_stub`)', '');
+  if (index.skippedFiles.length === 0) {
+    lines.push('_Ningún archivo omitido._');
+  } else {
+    lines.push('| Archivo | Categoría | Paquete | Tamaño (KB) | Motivo |');
+    lines.push('| --- | --- | --- | ---: | --- |');
+    for (const sk of index.skippedFiles) {
+      lines.push(
+        `| \`${sk.relativePath}\` | \`${sk.skipCategory}\` | ${sk.matchedVendorPackage ? `\`${sk.matchedVendorPackage}\`` : '-'} | ${(sk.sizeBytes / 1024).toFixed(1)} | ${sk.reason} |`
+      );
+    }
+  }
+
+  lines.push('', '## Mapa Global de `moduleId` → Paquete / Archivo', '');
+  const shownMap = index.moduleMap.filter((m) => m.resolvedTarget !== null).slice(0, 120);
+  if (shownMap.length === 0) {
+    lines.push('_Sin referencias resueltas._');
+  } else {
+    lines.push('| `moduleId` | Destino resuelto | Origen | Categoría |');
+    lines.push('| --- | --- | --- | --- |');
+    for (const entry of shownMap) {
+      lines.push(
+        `| \`${entry.moduleId}\` | \`${entry.resolvedTarget}\` | \`${entry.sourceFile}\` | ${entry.skipCategory ? `\`${entry.skipCategory}\`` : 'business'} |`
+      );
+    }
+    if (index.moduleMap.length > shownMap.length) {
+      lines.push(`\n_... y ${index.moduleMap.length - shownMap.length} entradas adicionales en \`project_index.json\`._`);
+    }
+  }
+
+  return `${lines.join('\n')}\n`;
+}

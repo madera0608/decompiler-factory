@@ -1,9 +1,10 @@
 {
   "name": "decompiler-factory",
-  "version": "2.0.4",
+  "version": "2.1.0",
   "description": "Pipeline AST + RAG + Ollama 0.40.26 multi-modelo para ingenieria inversa de Next.js / React (epay)",
   "main": "src/workers/runWorker.ts",
   "scripts": {
+    "auto": "node --env-file-if-exists=.env --import tsx src/workers/auto.ts",
     "ingest": "node --env-file=.env --import tsx src/workers/ingest.ts",
     "worker": "node --env-file=.env --import tsx src/workers/runWorker.ts",
     "assemble": "node --env-file=.env --import tsx src/workers/assemble.ts",

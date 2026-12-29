@@ -115,11 +115,22 @@ export function assembleRowsDeterministically(
   return units;
 }
 
-async function main(): Promise<void> {
-  const env = loadEnv();
-  const args = process.argv.slice(2);
-  const projectName = parseFlagValue(args, '--project=') || env.projectName;
-  const outRoot = parseFlagValue(args, '--output=') || env.outputDir;
+export interface AssembleSummary {
+  baseOut: string;
+  totalUnits: number;
+  validUnits: number;
+  invalidUnits: number;
+  incompleteUnits: number;
+}
+
+export async function runAssemble(options?: {
+  projectName?: string;
+  outputDir?: string;
+  env?: ReturnType<typeof loadEnv>;
+}): Promise<AssembleSummary> {
+  const env = options?.env ?? loadEnv();
+  const projectName = options?.projectName || env.projectName;
+  const outRoot = options?.outputDir || env.outputDir;
 
   const repo = new PostgresRepoV2(env.pg);
   const validator = new CodeValidatorService();
@@ -147,7 +158,7 @@ async function main(): Promise<void> {
       const outFilePath = path.join(targetDir, `${safeUnit}${ext}`);
       const relOutFile = path.relative(baseOut, outFilePath).replace(/\\/g, '/');
       const header = [
-        `// Ensamblado determinista v2.0.4 | proyecto=${projectName} | origen=${unit.filePath}`,
+        `// Ensamblado determinista v2.1.0 | proyecto=${projectName} | origen=${unit.filePath}`,
         `// Unidad=${unit.unitName} | partes=${unit.partsReceived}/${unit.partsExpected ?? unit.partsReceived} | fuente=${unit.sourceKind}`,
         unit.syntaxErrors.length > 0
           ? `// ADVERTENCIA sintaxis Babel: ${unit.syntaxErrors.join(' | ')}`
@@ -161,7 +172,7 @@ async function main(): Promise<void> {
       }
 
       console.log(
-        `[Assemble v2.0.4] ${relOutFile} (${unit.unitName}) -> sourceKind=${unit.sourceKind} valid=${unit.syntaxErrors.length === 0}`
+        `[Assemble v2.1.0] ${relOutFile} (${unit.unitName}) -> sourceKind=${unit.sourceKind} valid=${unit.syntaxErrors.length === 0}`
       );
 
       const { code: _code, documentationMd: _doc, ...meta } = unit;
@@ -184,11 +195,27 @@ async function main(): Promise<void> {
     );
 
     console.log(
-      `[Assemble v2.0.4] Unidades=${units.length} | validas=${validCount} | con_errores=${invalidCount} | incompletas=${incompleteCount} -> ${baseOut}`
+      `[Assemble v2.1.0] Unidades=${units.length} | validas=${validCount} | con_errores=${invalidCount} | incompletas=${incompleteCount} -> ${baseOut}`
     );
+
+    return {
+      baseOut,
+      totalUnits: units.length,
+      validUnits: validCount,
+      invalidUnits: invalidCount,
+      incompleteUnits: incompleteCount,
+    };
   } finally {
     await repo.close();
   }
+}
+
+async function main(): Promise<void> {
+  const env = loadEnv();
+  const args = process.argv.slice(2);
+  const projectName = parseFlagValue(args, '--project=') || env.projectName;
+  const outRoot = parseFlagValue(args, '--output=') || env.outputDir;
+  await runAssemble({ projectName, outputDir: outRoot, env });
 }
 
 const isDirectRun =

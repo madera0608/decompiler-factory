@@ -198,6 +198,19 @@ export class RabbitMQTopology {
     };
   }
 
+  /**
+   * Purga las 7 colas RabbitMQ de v2 (invocado solo con `--reset` en `npm run auto`).
+   */
+  async purgeAllV2Queues(): Promise<Record<QueueName, number>> {
+    const ch = await this.ensureChannel();
+    const purged = {} as Record<QueueName, number>;
+    for (const q of Object.values(RABBITMQ_TOPOLOGY.queues)) {
+      const ok = await ch.purgeQueue(q.name);
+      purged[q.name] = ok.messageCount;
+    }
+    return purged;
+  }
+
   async failMessage(queueName: QueueName, msg: Message, err: unknown): Promise<void> {
     await this.routeFailure(queueName, msg, err);
   }

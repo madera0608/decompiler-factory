@@ -510,6 +510,80 @@ export class PostgresRepoV2 {
     );
   }
 
+  /**
+   * Vacia exclusivamente las tablas *_v2 (nunca toca tablas legacy de v1).
+   * Invocado unicamente cuando el usuario pasa `--reset` en `npm run auto`.
+   */
+  async resetV2Tables(): Promise<void> {
+    await this.pool.query(
+      'TRUNCATE TABLE llm_executions_v2, code_modules_v2, visual_artifacts_v2, runtime_locks_v2;'
+    );
+  }
+
+  /**
+   * Consulta ligera de modulos pendientes para reanudacion incremental en `auto.ts`.
+   */
+  async getPendingModulesForAuto(
+    projectName: string,
+    statuses: ModuleStatus[] = [
+      'AST_EXTRACTED',
+      'INDEXED',
+      'TRIAGED',
+      'EXTRACT_FAST_DONE',
+      'NEEDS_REVIEW',
+      'FAILED',
+    ]
+  ): Promise<
+    Array<{
+      id: string;
+      chunkName: string;
+      filePath: string;
+      status: ModuleStatus;
+      triageRoute: string | null;
+      hasDocumentationMd: boolean;
+    }>
+  > {
+    const res = await this.pool.query(
+      `SELECT
+        id,
+        chunk_name,
+        file_path,
+        status,
+        triage_result->>'route' AS triage_route,
+        (documentation_md IS NOT NULL AND LENGTH(TRIM(documentation_md)) > 0) AS has_documentation_md
+       FROM code_modules_v2
+       WHERE project_name = $1
+         AND status = ANY($2::text[])
+       ORDER BY file_path ASC, chunk_name ASC`,
+      [projectName, statuses]
+    );
+
+    return res.rows.map((r) => ({
+      id: String(r.id),
+      chunkName: String(r.chunk_name),
+      filePath: String(r.file_path),
+      status: r.status as ModuleStatus,
+      triageRoute: (r.triage_route as string | null) ?? null,
+      hasDocumentationMd: Boolean(r.has_documentation_md),
+    }));
+  }
+
+  async getProjectStatusCounts(projectName: string): Promise<Record<string, number>> {
+    const res = await this.pool.query(
+      `SELECT status, COUNT(*)::int AS cnt
+       FROM code_modules_v2
+       WHERE project_name = $1
+       GROUP BY status
+       ORDER BY status ASC`,
+      [projectName]
+    );
+    const counts: Record<string, number> = {};
+    for (const row of res.rows) {
+      counts[String(row.status)] = Number(row.cnt ?? 0);
+    }
+    return counts;
+  }
+
   async close(): Promise<void> {
     await this.pool.end();
   }

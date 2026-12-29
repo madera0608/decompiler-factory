@@ -156,6 +156,17 @@ function nsToMs(totalDurationNs: number | undefined, fallbackMs: number): number
   return Math.max(0, Math.round(fallbackMs));
 }
 
+function formatConditionalImportHints(input: ChunkPromptInput): string {
+  const hints: string[] = [];
+  if (input.astFacts.astSqlArtifacts.usesMssql) {
+    hints.push('Si usas `sql.*`, incluye `import sql from "mssql";`.');
+  }
+  if (/\bNextRequest\b/.test(input.code) || input.astFacts.astHttpMethods.length > 0) {
+    hints.push('Si tipas `NextRequest`, incluye `import type { NextRequest } from "next/server";`.');
+  }
+  return hints.length > 0 ? `Imports condicionales requeridos:\n${hints.join('\n')}` : '';
+}
+
 function formatVerifiedAstContext(facts: DeterministicAstFacts): string {
   const lines: string[] = [];
   if (facts.astRoutes.length > 0) lines.push(`routes: ${facts.astRoutes.join(', ')}`);
@@ -430,13 +441,16 @@ export class OllamaClient {
    */
   async reconstructFastTypeScript(input: ChunkPromptInput): Promise<RawCodeLlmOutput> {
     const profile = MODEL_PROFILES.fastExtract;
-    const prompt = [
+    const importHints = formatConditionalImportHints(input);
+    const sections = [
       `Archivo: ${input.filePath} | Fragmento: ${input.chunkName} | Capa: ${input.layer}`,
       'Hechos AST verificados (preservar todos, incluidos exports reales):',
       formatVerifiedAstContext(input.astFacts),
+      ...(importHints ? [importHints] : []),
       'Codigo JS compilado a reconstruir a TypeScript (no inventar stubs ni funciones externas):',
       input.code,
-    ].join('\n\n');
+    ];
+    const prompt = sections.join('\n\n');
 
     const estimatedPromptTokens = estimateTokens(
       `${FIXED_SYSTEM_PROMPTS.fastReconstruct}\n${prompt}`
@@ -622,10 +636,12 @@ export class OllamaClient {
     const profile = MODEL_PROFILES.nightly;
     // v2.0.4: Aislamiento RAG en reconstruccion de codigo — NO inyectar raw_ast_code ni reconstructed_ts
     // de otros chunks para evitar contaminacion cruzada (ej. entry_42410::x mezclado dentro de mod_29465).
+    const importHints = formatConditionalImportHints(input);
     const sections = [
       `Archivo: ${input.filePath} | Fragmento: ${input.chunkName} | Capa: ${input.layer}`,
       'Hechos AST verificados (preservar todos, incluidos exports reales):',
       formatVerifiedAstContext(input.astFacts),
+      ...(importHints ? [importHints] : []),
       'Codigo JS compilado a reconstruir a TypeScript/TSX (no inventar funciones ni datos ficticios):',
       input.code,
     ];

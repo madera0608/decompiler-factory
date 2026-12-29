@@ -391,4 +391,35 @@ describe('runWorker enrutamiento hibrido determinista v2.0.1', () => {
     assert.equal(published.length, 1);
     assert.equal(published[0]?.rk, RABBITMQ_TOPOLOGY.queues.docsArchitect.routingKey);
   });
+
+  it('v2.1.0: wrapper SP corto (<=550 chars, 1 SP, sin try/catch) va a extract_fast; mod_29465 complejo va a reconstruct_nightly', () => {
+    const shortSp = baseModule();
+    shortSp.rawAstCode =
+      'async function createFlow(id) { return db.request().input("id", id).execute("usp_flowrequest_create"); }';
+    shortSp.astSqlArtifacts.usesMssql = true;
+    shortSp.astSqlArtifacts.storedProcedures = ['usp_flowrequest_create'];
+    shortSp.astMetadata.hasTryCatch = false;
+    shortSp.astMetadata.tokenEstimate = Math.ceil(shortSp.rawAstCode.length / 3.5);
+
+    const shortDecision = evaluateAstOverride(shortSp);
+    assert.ok(shortDecision && !shortDecision.skip);
+    assert.equal(shortDecision.triageResult.route, 'extract_fast');
+    assert.equal(shortDecision.triageResult.routingSource, 'ast_override');
+
+    const complexSp = baseModule();
+    complexSp.rawAstCode = `async function g(d) {\n${'  req.input("k", d);\n'.repeat(55)}  return req.execute("usp_ach_consent_log_create");\n}\nasync function h(i) { return req.execute("usp_ach_debit_info_tmp_create"); }`;
+    assert.ok(complexSp.rawAstCode.length > 550);
+    complexSp.astSqlArtifacts.usesMssql = true;
+    complexSp.astSqlArtifacts.storedProcedures = [
+      'usp_ach_consent_log_create',
+      'usp_ach_debit_info_tmp_create',
+    ];
+    complexSp.astMetadata.hasTryCatch = false;
+    complexSp.astMetadata.tokenEstimate = Math.ceil(complexSp.rawAstCode.length / 3.5);
+
+    const complexDecision = evaluateAstOverride(complexSp);
+    assert.ok(complexDecision && !complexDecision.skip);
+    assert.equal(complexDecision.triageResult.route, 'reconstruct_nightly');
+    assert.equal(complexDecision.triageResult.routingSource, 'ast_override');
+  });
 });

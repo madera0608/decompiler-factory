@@ -640,4 +640,68 @@ describe('OllamaClient payloads (Ollama 0.40.26)', () => {
     assert.equal(prompt.includes('NEIGHBOR_RAW_BODY_MUST_NOT_APPEAR'), false);
     assert.equal(prompt.includes(hugeTs), false);
   });
+
+  it('v2.1.0: prompts de reconstruccion inyectan hints de sql / NextRequest solo de forma condicional', async () => {
+    const captured: OllamaTransportRequest[] = [];
+    const client = new OllamaClient({
+      transport: async (req) => {
+        captured.push(req);
+        return { response: 'export function clean(x: string) { return x.trim(); }', done_reason: 'stop' };
+      },
+    });
+
+    // System prompts fijos ya no deben exigir imports incondicionalmente
+    assert.equal(FIXED_SYSTEM_PROMPTS.fastReconstruct.includes('import sql from "mssql"'), false);
+    assert.equal(FIXED_SYSTEM_PROMPTS.nightly.includes('import sql from "mssql"'), false);
+    assert.equal(FIXED_SYSTEM_PROMPTS.fastReconstruct.includes('NextRequest'), false);
+    assert.equal(FIXED_SYSTEM_PROMPTS.nightly.includes('NextRequest'), false);
+
+    // 1. Chunk puro sin SQL ni HTTP -> sin hints de mssql ni NextRequest
+    const plainFacts = sampleAstFacts({
+      astHttpMethods: [],
+      astSqlArtifacts: { usesMssql: false, storedProcedures: [], verbs: [], tables: [] },
+    });
+    await client.reconstructFastTypeScript({
+      filePath: 'utils/str.js',
+      chunkName: 'str::clean',
+      layer: 'shared',
+      code: 'export function clean(x) { return x.trim(); }',
+      astFacts: plainFacts,
+    });
+    const plainPrompt = String(captured[0]!.payload.prompt);
+    assert.equal(plainPrompt.includes('import sql from "mssql"'), false);
+    assert.equal(plainPrompt.includes('NextRequest'), false);
+
+    // 2. Chunk SQL puro sin HTTP -> hint sql SI, NextRequest NO
+    const sqlOnlyFacts = sampleAstFacts({
+      astHttpMethods: [],
+      astSqlArtifacts: { usesMssql: true, storedProcedures: ['usp_flowrequest_create'], verbs: ['EXEC'], tables: [] },
+    });
+    await client.reconstructHeavyTypeScript({
+      filePath: '.next/server/chunks/390.js',
+      chunkName: '390::mod_41222',
+      layer: 'shared',
+      code: 'function f(id) { return sql.request().execute("usp_flowrequest_create"); }',
+      astFacts: sqlOnlyFacts,
+    });
+    const sqlPrompt = String(captured[1]!.payload.prompt);
+    assert.ok(sqlPrompt.includes('import sql from "mssql"'));
+    assert.equal(sqlPrompt.includes('NextRequest'), false);
+
+    // 3. Handler HTTP sin SQL -> hint NextRequest SI, sql NO
+    const httpOnlyFacts = sampleAstFacts({
+      astHttpMethods: ['POST'],
+      astSqlArtifacts: { usesMssql: false, storedProcedures: [], verbs: [], tables: [] },
+    });
+    await client.reconstructFastTypeScript({
+      filePath: '.next/server/app/api/ping/route.js',
+      chunkName: 'route::entry::POST',
+      layer: 'backend_nextjs',
+      code: 'async function POST(req) { return Response.json({ ok: true }); }',
+      astFacts: httpOnlyFacts,
+    });
+    const httpPrompt = String(captured[2]!.payload.prompt);
+    assert.equal(httpPrompt.includes('import sql from "mssql"'), false);
+    assert.ok(httpPrompt.includes('import type { NextRequest } from "next/server"'));
+  });
 });

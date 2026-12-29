@@ -45,6 +45,8 @@ export interface AstLiterals {
   headers: string[];
 }
 
+export type SkipCategory = 'vendor_dependency' | 'framework_runtime' | 'trivial_stub';
+
 export interface AstMetadata {
   hasAsync: boolean;
   hasTryCatch: boolean;
@@ -59,6 +61,9 @@ export interface AstMetadata {
   externalChunkIds?: number[];
   skippedShimCount?: number;
   skippedStubCount?: number;
+  skipCategory?: SkipCategory;
+  matchedVendorPackage?: string | null;
+  resolvedModuleRefs?: string[];
 }
 
 export interface DeterministicAstFacts {
