@@ -52,6 +52,13 @@ export interface AstMetadata {
   headerContext: string;
   tokenEstimate: number;
   isIndivisible: boolean;
+  nodeBuiltins?: string[];
+  webpackChunkId?: number | string | null;
+  webpackModuleId?: number | string | null;
+  entryModuleId?: number | string | null;
+  externalChunkIds?: number[];
+  skippedShimCount?: number;
+  skippedStubCount?: number;
 }
 
 export interface DeterministicAstFacts {
@@ -83,6 +90,7 @@ export interface TriageResult {
   domain: string;
   reason: string;
   needsReconstruction: boolean;
+  routingSource?: 'ast_override' | 'llm_triage';
 }
 
 export interface FastExtractionResult {
@@ -124,6 +132,8 @@ export interface ValidationReportV2 {
   llmErrors: string[];
   repeatedArrayPaths: string[];
   warnings: string[];
+  rawResponseHead?: string;
+  rawResponseTail?: string;
 }
 
 export interface LlmExecutionTelemetry {

@@ -1,14 +1,22 @@
 // src/workers/ingest.ts
-// Uso: npm run ingest -- <subcarpeta_en_input> [--project=epay] [--layer=auto|backend_nextjs|frontend_react|shared] [--bundle] [--force]
+// Uso: npm run ingest -- <ruta_en_input> [--project=epay] [--layer=auto|backend_nextjs|frontend_react|shared] [--bundle] [--force] [--dry-run]
 
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { loadEnv } from '../config/env.ts';
 import { RABBITMQ_TOPOLOGY } from '../config/models.ts';
-import type { AppLayer, EmbedTaskMessage } from '../domain/types.ts';
+import type { AppLayer, EmbedTaskMessage, ParsedChunkV2 } from '../domain/types.ts';
 import { AstParserService } from '../infrastructure/ast/AstParserService.ts';
 import { PostgresRepoV2 } from '../infrastructure/database/PostgresRepoV2.ts';
 import { RabbitMQTopology } from '../infrastructure/queue/RabbitMQTopology.ts';
+
+const KNOWN_RUNTIME_FILENAMES = [
+  /^webpack-runtime\.[cm]?js$/i,
+  /^webpack-[a-f0-9]+\.[cm]?js$/i,
+  /^polyfills-[a-f0-9]+\.[cm]?js$/i,
+  /^framework-[a-f0-9]+\.[cm]?js$/i,
+  /^main-app-[a-f0-9]+\.[cm]?js$/i,
+];
 
 function parseFlagValue(args: string[], prefix: string): string | undefined {
   const match = args.find((a) => a.startsWith(prefix));
@@ -25,6 +33,40 @@ function parseLayerFlag(raw: string | undefined): AppLayer | 'auto' {
   );
 }
 
+/**
+ * Resuelve rutas sin duplicar `input/input/`.
+ * Soporta ruta absoluta, ruta que inicia con `INPUT_DIR` (`input/foo`, `./input/foo`),
+ * o ruta relativa dentro de `INPUT_DIR` (`foo`).
+ */
+export function resolveTargetDir(
+  folderArg: string,
+  inputDir: string,
+  cwd: string = process.cwd()
+): string {
+  if (path.isAbsolute(folderArg)) {
+    return path.normalize(folderArg);
+  }
+
+  const cleanInput = inputDir
+    .replace(/\\/g, '/')
+    .replace(/^\.\//, '')
+    .replace(/\/+$/, '');
+  const cleanArg = folderArg
+    .replace(/\\/g, '/')
+    .replace(/^\.\//, '')
+    .replace(/\/+$/, '');
+
+  if (cleanInput && (cleanArg === cleanInput || cleanArg.startsWith(`${cleanInput}/`))) {
+    return path.resolve(cwd, cleanArg);
+  }
+
+  return path.resolve(cwd, cleanInput || 'input', cleanArg);
+}
+
+function isPureRuntimeFilename(fileName: string): boolean {
+  return KNOWN_RUNTIME_FILENAMES.some((pattern) => pattern.test(fileName));
+}
+
 async function collectFiles(
   astService: AstParserService,
   dir: string,
@@ -36,10 +78,16 @@ async function collectFiles(
   for (const entry of entries) {
     const fullPath = path.join(dir, entry.name);
     if (entry.isDirectory()) {
+      // NO ignoramos `.next/server/chunks/` porque pueden contener modulos de negocio.
       if (entry.name === '_unpacked' || entry.name === 'node_modules' || entry.name === '.git') {
         continue;
       }
       files.push(...(await collectFiles(astService, fullPath, isBundle)));
+      continue;
+    }
+
+    if (isPureRuntimeFilename(entry.name)) {
+      console.log(`[Skip] Archivo de runtime conocido ignorado: ${entry.name}`);
       continue;
     }
 
@@ -65,6 +113,22 @@ async function collectFiles(
   return files;
 }
 
+function printDryRunTable(chunks: ParsedChunkV2[]): void {
+  const rows = chunks.map((c) => ({
+    chunk_name: c.chunkName,
+    chars: c.rawAstCode.length,
+    est_tokens: c.astMetadata.tokenEstimate,
+    status: c.status,
+    http_methods: c.astHttpMethods.join(',') || '-',
+    sp_count: c.astSqlArtifacts.storedProcedures.length,
+    external_chunks: c.astMetadata.externalChunkIds?.join(',') || '-',
+    shims_skipped: c.astMetadata.skippedShimCount ?? 0,
+    stubs_skipped: c.astMetadata.skippedStubCount ?? 0,
+  }));
+
+  console.table(rows);
+}
+
 async function main(): Promise<void> {
   const env = loadEnv();
   const args = process.argv.slice(2);
@@ -72,7 +136,7 @@ async function main(): Promise<void> {
 
   if (!folderArg) {
     console.error(
-      'Uso: npm run ingest -- <subcarpeta_en_input> [--project=epay] [--layer=auto|backend_nextjs|frontend_react|shared] [--bundle] [--force]'
+      'Uso: npm run ingest -- <ruta_en_input> [--project=epay] [--layer=auto|backend_nextjs|frontend_react|shared] [--bundle] [--force] [--dry-run]'
     );
     process.exit(1);
   }
@@ -81,11 +145,31 @@ async function main(): Promise<void> {
   const layer = parseLayerFlag(parseFlagValue(args, '--layer='));
   const isBundle = args.includes('--bundle');
   const force = args.includes('--force');
+  const dryRun = args.includes('--dry-run');
 
-  const inputBase = path.resolve(process.cwd(), env.inputDir);
-  const targetDir = path.resolve(inputBase, folderArg);
-
+  const targetDir = resolveTargetDir(folderArg, env.inputDir);
   const astService = new AstParserService({ maxChunkChars: env.pipeline.maxChunkChars });
+
+  const files = await collectFiles(astService, targetDir, isBundle);
+  console.log(
+    `[Ingest v2.0.1] Proyecto="${projectName}" | Dir="${targetDir}" | Archivos=${files.length} | MAX_CHUNK_CHARS=${env.pipeline.maxChunkChars} | dryRun=${dryRun}`
+  );
+
+  if (dryRun) {
+    const allChunks: ParsedChunkV2[] = [];
+    for (const filePath of files) {
+      const relativePath = path.relative(targetDir, filePath).replace(/\\/g, '/');
+      const chunks = await astService.formatAndChunkFile(filePath, relativePath, layer);
+      allChunks.push(...chunks);
+    }
+    printDryRunTable(allChunks);
+    const skipped = allChunks.filter((c) => c.status === 'SKIPPED_RUNTIME').length;
+    console.log(
+      `[DryRun] Total chunks=${allChunks.length} | extractables=${allChunks.length - skipped} | skipped_runtime=${skipped} (sin conexion a PG/RabbitMQ)`
+    );
+    return;
+  }
+
   const repo = new PostgresRepoV2(env.pg);
   const queue = new RabbitMQTopology(env.rabbitmq);
 
@@ -97,10 +181,6 @@ async function main(): Promise<void> {
 
   try {
     await queue.connect();
-    const files = await collectFiles(astService, targetDir, isBundle);
-    console.log(
-      `[Ingest v2] Proyecto="${projectName}" | Archivos=${files.length} | MAX_CHUNK_CHARS=${env.pipeline.maxChunkChars}`
-    );
 
     for (const filePath of files) {
       const relativePath = path.relative(targetDir, filePath).replace(/\\/g, '/');
@@ -143,7 +223,7 @@ async function main(): Promise<void> {
     }
 
     console.log(
-      `\n[Ingest v2] Resumen: total=${totalChunks}, encolados=${enqueuedChunks}, skipped_runtime=${skippedRuntime}, sin_cambios=${unchangedChunks}, errores=${failedChunks}`
+      `\n[Ingest v2.0.1] Resumen: total=${totalChunks}, encolados=${enqueuedChunks}, skipped_runtime=${skippedRuntime}, sin_cambios=${unchangedChunks}, errores=${failedChunks}`
     );
   } finally {
     await queue.close();
@@ -151,7 +231,13 @@ async function main(): Promise<void> {
   }
 }
 
-main().catch((err) => {
-  console.error('[Ingest v2] Error fatal:', err);
-  process.exit(1);
-});
+const isDirectRun =
+  process.argv[1] !== undefined &&
+  path.resolve(process.argv[1]).endsWith(path.join('src', 'workers', 'ingest.ts'));
+
+if (isDirectRun) {
+  main().catch((err) => {
+    console.error('[Ingest v2.0.1] Error fatal:', err);
+    process.exit(1);
+  });
+}

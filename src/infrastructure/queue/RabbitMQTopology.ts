@@ -187,6 +187,17 @@ export class RabbitMQTopology {
     this.requireChannel().ack(msg);
   }
 
+  async getQueueStats(
+    queueName: QueueName
+  ): Promise<{ messageCount: number; consumerCount: number }> {
+    const ch = await this.ensureChannel();
+    const ok = await ch.checkQueue(queueName);
+    return {
+      messageCount: ok.messageCount,
+      consumerCount: ok.consumerCount,
+    };
+  }
+
   async failMessage(queueName: QueueName, msg: Message, err: unknown): Promise<void> {
     await this.routeFailure(queueName, msg, err);
   }

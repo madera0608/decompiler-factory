@@ -1,5 +1,5 @@
 // src/workers/runWorker.ts
-// Unico lanzador parametrizado v2.0.0: --mode=embed|triage|day|vision|nightly
+// Unico lanzador parametrizado v2.0.1: --mode=embed|triage|day|vision|nightly [--exit-when-empty]
 
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
@@ -24,17 +24,19 @@ import type {
 } from '../domain/types.ts';
 import { OllamaClient } from '../infrastructure/ollama/OllamaClient.ts';
 import { PostgresRepoV2 } from '../infrastructure/database/PostgresRepoV2.ts';
-import { RabbitMQTopology } from '../infrastructure/queue/RabbitMQTopology.ts';
+import { RabbitMQTopology, type QueueName } from '../infrastructure/queue/RabbitMQTopology.ts';
 import { CodeValidatorService } from '../infrastructure/validation/CodeValidatorService.ts';
 
 const VALID_MODES = new Set<WorkerMode>(['embed', 'triage', 'day', 'vision', 'nightly']);
+const CRITICAL_PACKAGES = new Set(['stripe', 'plaid', 'square', 'next-auth', 'zod', 'jose']);
+const EXIT_EMPTY_GRACE_MS = 3000;
 
 function parseWorkerMode(args: string[]): WorkerMode {
   const flag = args.find((a) => a.startsWith('--mode='));
   const raw = flag ? flag.slice('--mode='.length) : '';
   if (!VALID_MODES.has(raw as WorkerMode)) {
     throw new Error(
-      `Modo invalido "${raw}". Uso: npm run worker -- --mode=embed|triage|day|vision|nightly`
+      `Modo invalido "${raw}". Uso: npm run worker -- --mode=embed|triage|day|vision|nightly [--exit-when-empty]`
     );
   }
   return raw as WorkerMode;
@@ -44,23 +46,156 @@ function lockForMode(mode: WorkerMode): LockName {
   return mode === 'embed' || mode === 'triage' ? 'gpu-slot' : 'cpu-slot';
 }
 
-function fallbackTriageRoute(module: CodeModuleRecordV2): TriageRoute {
+function queuesForMode(mode: WorkerMode): QueueName[] {
+  switch (mode) {
+    case 'embed':
+      return [RABBITMQ_TOPOLOGY.queues.embed.name];
+    case 'triage':
+      return [RABBITMQ_TOPOLOGY.queues.triage.name];
+    case 'day':
+      return [
+        RABBITMQ_TOPOLOGY.queues.extractFast.name,
+        RABBITMQ_TOPOLOGY.queues.docsArchitect.name,
+      ];
+    case 'vision':
+      return [RABBITMQ_TOPOLOGY.queues.visionOcr.name];
+    case 'nightly':
+      return [RABBITMQ_TOPOLOGY.queues.reconstructNightly.name];
+  }
+}
+
+function hasMinifiedCodeSignals(code: string): boolean {
+  return (
+    /\(\s*0\s*,/.test(code) ||
+    /[(,]\s*[a-z]\s*:\s*any\b/.test(code) ||
+    /\(\s*[a-z]\s*,\s*[a-z](?:\s*,\s*[a-z])?\s*\)\s*=>/.test(code)
+  );
+}
+
+export type DeterministicTriageDecision =
+  | { skip: true; reason: string }
+  | { skip: false; triageResult: TriageResult };
+
+/**
+ * Enrutamiento hibrido determinista que protege contra decisiones ambiguas de `qwen3:0.6b`.
+ */
+export function resolveDeterministicRoute(
+  module: Pick<
+    CodeModuleRecordV2,
+    | 'rawAstCode'
+    | 'astRoutes'
+    | 'astHttpMethods'
+    | 'astSqlArtifacts'
+    | 'astLiterals'
+    | 'astMetadata'
+  >,
+  llmTriage?: TriageResult | null
+): DeterministicTriageDecision {
+  if (module.astMetadata.isRuntimeBoilerplate) {
+    return {
+      skip: true,
+      reason: 'Marcado como boilerplate de runtime Next.js (SKIPPED_RUNTIME).',
+    };
+  }
+
   const pkgs = new Set(module.astLiterals.npmPackages);
+  const hasSql =
+    module.astSqlArtifacts.usesMssql || module.astSqlArtifacts.storedProcedures.length > 0;
+  const hasHttpMethods = module.astHttpMethods.length > 0;
+  const hasCriticalPackage = [...CRITICAL_PACKAGES].some((pkg) => pkgs.has(pkg));
+  const hasMinifiedSignals = hasMinifiedCodeSignals(module.rawAstCode);
+
+  const reasons: string[] = [];
+  if (hasSql) reasons.push('SQL/mssql/usp_* detectado');
+  if (hasHttpMethods) reasons.push(`metodos HTTP [${module.astHttpMethods.join(',')}]`);
+  if (hasCriticalPackage) {
+    const matched = [...CRITICAL_PACKAGES].filter((p) => pkgs.has(p));
+    reasons.push(`paquetes criticos [${matched.join(',')}]`);
+  }
+  if (hasMinifiedSignals) reasons.push('codigo minificado detectado');
+
+  if (reasons.length > 0) {
+    const isComplex =
+      module.astMetadata.tokenEstimate >= 350 ||
+      (hasSql && module.astMetadata.hasTryCatch) ||
+      module.astHttpMethods.length >= 2;
+    const route: TriageRoute = isComplex ? 'reconstruct_nightly' : 'extract_fast';
+    const domain = hasSql
+      ? 'database-sql'
+      : hasCriticalPackage
+        ? 'security-or-payments'
+        : hasHttpMethods
+          ? 'api-route'
+          : llmTriage?.domain || 'general';
+
+    return {
+      skip: false,
+      triageResult: {
+        route,
+        complexity: isComplex ? 'high' : 'medium',
+        domain,
+        reason: `Override AST (${reasons.join('; ')})`,
+        needsReconstruction: true,
+        routingSource: 'ast_override',
+      },
+    };
+  }
+
+  if (llmTriage) {
+    return {
+      skip: false,
+      triageResult: {
+        ...llmTriage,
+        reason: llmTriage.reason.trim() || `Clasificado por qwen3:0.6b -> ${llmTriage.route}`,
+        routingSource: 'llm_triage',
+      },
+    };
+  }
+
+  const fallbackRoute: TriageRoute =
+    module.rawAstCode.length <= 700 && !module.astMetadata.hasTryCatch
+      ? 'extract_fast'
+      : 'docs_architect';
+
+  return {
+    skip: false,
+    triageResult: {
+      route: fallbackRoute,
+      complexity: fallbackRoute === 'extract_fast' ? 'low' : 'medium',
+      domain: 'fallback-ast',
+      reason: 'Clasificacion de respaldo por tamano/estructura AST.',
+      needsReconstruction: false,
+      routingSource: 'ast_override',
+    },
+  };
+}
+
+/**
+ * Regla determinista AST tras `q.extract.fast` para decidir si escala a `q.docs.architect`.
+ */
+export function shouldSendToArchitectDocs(
+  module: Pick<
+    CodeModuleRecordV2,
+    'astRoutes' | 'astHttpMethods' | 'astSqlArtifacts' | 'astLiterals' | 'astMetadata'
+  >
+): boolean {
+  if (module.astSqlArtifacts.usesMssql || module.astSqlArtifacts.storedProcedures.length > 0) {
+    return true;
+  }
+  if (module.astRoutes.length > 0 || module.astHttpMethods.length > 0) {
+    return true;
+  }
+  const pkgs = new Set(module.astLiterals.npmPackages);
+  if (pkgs.has('mssql') || [...CRITICAL_PACKAGES].some((pkg) => pkgs.has(pkg))) {
+    return true;
+  }
   if (
-    module.astSqlArtifacts.usesMssql ||
-    module.astSqlArtifacts.storedProcedures.length > 0 ||
-    pkgs.has('stripe') ||
-    pkgs.has('plaid') ||
-    pkgs.has('square') ||
-    pkgs.has('next-auth') ||
-    pkgs.has('jose')
+    module.astMetadata.tokenEstimate >= 250 &&
+    (module.astMetadata.hasAsync || module.astMetadata.hasTryCatch)
   ) {
-    return 'reconstruct_nightly';
+    return true;
   }
-  if (module.rawAstCode.length <= 700 && !module.astMetadata.hasTryCatch) {
-    return 'extract_fast';
-  }
-  return 'docs_architect';
+  return false;
 }
 
 function buildEmbedText(module: CodeModuleRecordV2): string {
@@ -186,20 +321,70 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+async function logRemainingQueueCount(queue: RabbitMQTopology, queueName: QueueName): Promise<number> {
+  try {
+    const stats = await queue.getQueueStats(queueName);
+    console.log(`[Queue] Restantes en ${queueName}: ready=${stats.messageCount}`);
+    return stats.messageCount;
+  } catch {
+    return -1;
+  }
+}
+
+async function waitUntilQueuesEmpty(
+  queue: RabbitMQTopology,
+  queueNames: QueueName[],
+  getInFlight: () => number,
+  shouldStop: () => boolean
+): Promise<void> {
+  let emptySince: number | null = null;
+
+  while (!shouldStop()) {
+    if (getInFlight() > 0) {
+      emptySince = null;
+      await sleep(500);
+      continue;
+    }
+
+    let totalReady = 0;
+    for (const q of queueNames) {
+      const stats = await queue.getQueueStats(q);
+      totalReady += stats.messageCount;
+    }
+
+    if (totalReady === 0 && getInFlight() === 0) {
+      if (emptySince === null) {
+        emptySince = Date.now();
+      } else if (Date.now() - emptySince >= EXIT_EMPTY_GRACE_MS) {
+        console.log(
+          `[Worker] Colas vacias (${queueNames.join(', ')}) tras ${EXIT_EMPTY_GRACE_MS}ms de gracia; saliendo limpiamente.`
+        );
+        return;
+      }
+    } else {
+      emptySince = null;
+    }
+
+    await sleep(500);
+  }
+}
+
 async function runEmbedMode(
   env: AppEnvConfig,
   ollama: OllamaClient,
   repo: PostgresRepoV2,
   queue: RabbitMQTopology,
-  shouldStop: () => boolean
+  shouldStop: () => boolean,
+  exitWhenEmpty: boolean
 ): Promise<void> {
   const batchSize = env.pipeline.embedBatchSize;
   const idleUnloadMs = 60_000;
   let lastWorkAt = Date.now();
   let modelLoaded = false;
+  let emptySince: number | null = null;
 
   console.log(
-    `[Worker:embed] Escuchando '${RABBITMQ_TOPOLOGY.queues.embed.name}' (lotes=${batchSize}, keep_alive=${env.pipeline.embedKeepAlive})...`
+    `[Worker:embed] Escuchando '${RABBITMQ_TOPOLOGY.queues.embed.name}' (lotes=${batchSize}, keep_alive=${env.pipeline.embedKeepAlive}, exitWhenEmpty=${exitWhenEmpty})...`
   );
 
   while (!shouldStop()) {
@@ -209,6 +394,21 @@ async function runEmbedMode(
     );
 
     if (batch.length === 0) {
+      if (exitWhenEmpty) {
+        const stats = await queue.getQueueStats(RABBITMQ_TOPOLOGY.queues.embed.name);
+        if (stats.messageCount === 0) {
+          if (emptySince === null) {
+            emptySince = Date.now();
+          } else if (Date.now() - emptySince >= EXIT_EMPTY_GRACE_MS) {
+            console.log('[Worker:embed] Cola vacia tras ventana de gracia; saliendo limpiamente.');
+            break;
+          }
+          await sleep(500);
+          continue;
+        }
+        emptySince = null;
+      }
+
       if (modelLoaded && Date.now() - lastWorkAt > idleUnloadMs) {
         console.log('[Worker:embed] Cola inactiva; liberando VRAM 940M (keep_alive=0).');
         await ollama.unloadModel('embed');
@@ -218,6 +418,7 @@ async function runEmbedMode(
       continue;
     }
 
+    emptySince = null;
     lastWorkAt = Date.now();
     const loadedItems: Array<{
       item: (typeof batch)[number];
@@ -272,6 +473,7 @@ async function runEmbedMode(
       console.log(
         `[Worker:embed] Lote indexado (${loadedItems.length} modulos) en ${embedOutput.telemetry.durationMs}ms.`
       );
+      await logRemainingQueueCount(queue, RABBITMQ_TOPOLOGY.queues.embed.name);
     } catch (err) {
       console.error('[Worker:embed] Error en lote /api/embed:', err);
       for (const entry of loadedItems) {
@@ -281,7 +483,7 @@ async function runEmbedMode(
   }
 
   if (modelLoaded) {
-    console.log('[Worker:embed] Apagando: liberando VRAM 940M (keep_alive=0).');
+    console.log('[Worker:embed] Liberando VRAM 940M (keep_alive=0).');
     await ollama.unloadModel('embed').catch(() => undefined);
   }
 }
@@ -290,15 +492,23 @@ async function runTriageMode(
   ollama: OllamaClient,
   repo: PostgresRepoV2,
   queue: RabbitMQTopology,
-  validator: CodeValidatorService
+  validator: CodeValidatorService,
+  trackInFlight: (delta: number) => void
 ): Promise<void> {
-  console.log(`[Worker:triage] Escuchando '${RABBITMQ_TOPOLOGY.queues.triage.name}' (prefetch=1)...`);
+  const queueName = RABBITMQ_TOPOLOGY.queues.triage.name;
+  console.log(`[Worker:triage] Escuchando '${queueName}' (prefetch=1)...`);
 
-  await queue.consumeSequential<TriageTaskMessage>(
-    RABBITMQ_TOPOLOGY.queues.triage.name,
-    async (payload) => {
+  await queue.consumeSequential<TriageTaskMessage>(queueName, async (payload) => {
+    trackInFlight(1);
+    try {
       const mod = await repo.getModuleById(payload.moduleId);
       if (!mod || mod.status === 'SKIPPED_RUNTIME') return;
+
+      if (mod.astMetadata.isRuntimeBoilerplate) {
+        await repo.updateStatus(mod.id, 'SKIPPED_RUNTIME');
+        console.log(`[Worker:triage] ${mod.chunkName} -> SKIPPED_RUNTIME (override AST)`);
+        return;
+      }
 
       const output = await ollama.triageChunk({
         filePath: mod.filePath,
@@ -308,32 +518,36 @@ async function runTriageMode(
         astFacts: mod,
       });
 
-      const validation = validator.validateStructuredResponse(output.telemetry, output.parsed);
+      const validation = validator.validateStructuredResponse(
+        output.telemetry,
+        output.parsed,
+        {
+          rawResponseHead: output.rawResponseHead,
+          rawResponseTail: output.rawResponseTail,
+        }
+      );
 
       await repo.recordLlmExecution({
         projectName: mod.projectName,
         moduleId: mod.id,
-        queueName: RABBITMQ_TOPOLOGY.queues.triage.name,
+        queueName,
         telemetry: {
           ...output.telemetry,
           status: validation.isValid ? 'OK' : 'VALIDATION_WARNING',
         },
       });
 
-      const triageResult: TriageResult =
-        output.parsed && validation.isValid
-          ? output.parsed
-          : {
-              route: fallbackTriageRoute(mod),
-              complexity: 'medium',
-              domain: 'fallback-ast',
-              reason:
-                output.parseError ||
-                validation.llmErrors.join('; ') ||
-                'Clasificacion de respaldo por hechos AST.',
-              needsReconstruction: fallbackTriageRoute(mod) === 'reconstruct_nightly',
-            };
+      const decision = resolveDeterministicRoute(
+        mod,
+        output.parsed && validation.isValid ? output.parsed : null
+      );
+      if (decision.skip) {
+        await repo.updateStatus(mod.id, 'SKIPPED_RUNTIME');
+        console.log(`[Worker:triage] ${mod.chunkName} -> SKIPPED_RUNTIME`);
+        return;
+      }
 
+      const triageResult = decision.triageResult;
       await repo.saveTriageResult(mod.id, triageResult, validation);
 
       const enqueuedAt = new Date().toISOString();
@@ -367,10 +581,13 @@ async function runTriageMode(
       }
 
       console.log(
-        `[Worker:triage] ${mod.chunkName} -> ${triageResult.route} (${output.telemetry.durationMs}ms)`
+        `[Worker:triage] ${mod.chunkName} -> ${triageResult.route} (source=${triageResult.routingSource}, needsReconstruction=${triageResult.needsReconstruction}, ${output.telemetry.durationMs}ms)`
       );
+    } finally {
+      await logRemainingQueueCount(queue, queueName);
+      trackInFlight(-1);
     }
-  );
+  });
 }
 
 async function runDayMode(
@@ -378,16 +595,17 @@ async function runDayMode(
   ollama: OllamaClient,
   repo: PostgresRepoV2,
   queue: RabbitMQTopology,
-  validator: CodeValidatorService
+  validator: CodeValidatorService,
+  trackInFlight: (delta: number) => void
 ): Promise<void> {
   const runSerial = createSerialMutex();
-  console.log(
-    `[Worker:day] Escuchando serialmente '${RABBITMQ_TOPOLOGY.queues.extractFast.name}' y '${RABBITMQ_TOPOLOGY.queues.docsArchitect.name}'...`
-  );
+  const extractQueue = RABBITMQ_TOPOLOGY.queues.extractFast.name;
+  const docsQueue = RABBITMQ_TOPOLOGY.queues.docsArchitect.name;
+  console.log(`[Worker:day] Escuchando serialmente '${extractQueue}' y '${docsQueue}'...`);
 
-  await queue.consumeSequential<ExtractFastTaskMessage>(
-    RABBITMQ_TOPOLOGY.queues.extractFast.name,
-    async (payload) => {
+  await queue.consumeSequential<ExtractFastTaskMessage>(extractQueue, async (payload) => {
+    trackInFlight(1);
+    try {
       await runSerial(async () => {
         const mod = await repo.getModuleById(payload.moduleId);
         if (!mod) return;
@@ -400,23 +618,31 @@ async function runDayMode(
           astFacts: mod,
         });
 
-        const validation = validator.validateStructuredResponse(output.telemetry, output.parsed);
+        const validation = validator.validateStructuredResponse(
+          output.telemetry,
+          output.parsed,
+          {
+            rawResponseHead: output.rawResponseHead,
+            rawResponseTail: output.rawResponseTail,
+          }
+        );
 
         await repo.recordLlmExecution({
           projectName: mod.projectName,
           moduleId: mod.id,
-          queueName: RABBITMQ_TOPOLOGY.queues.extractFast.name,
+          queueName: extractQueue,
           telemetry: {
             ...output.telemetry,
             status: validation.isValid ? 'OK' : 'VALIDATION_WARNING',
           },
         });
 
-        const safeExtraction = output.parsed ?? {
-          summary: '',
-          renamedSymbols: [],
-          keyBehaviors: [],
-          needsArchitectDocs: true,
+        const escalateToDocs = shouldSendToArchitectDocs(mod);
+        const safeExtraction = {
+          summary: output.parsed?.summary ?? '',
+          renamedSymbols: output.parsed?.renamedSymbols ?? [],
+          keyBehaviors: output.parsed?.keyBehaviors ?? [],
+          needsArchitectDocs: escalateToDocs,
         };
 
         await repo.saveFastExtraction(
@@ -426,11 +652,11 @@ async function runDayMode(
           validation.isValid ? 'EXTRACT_FAST_DONE' : 'NEEDS_REVIEW'
         );
 
-        if (safeExtraction.needsArchitectDocs) {
+        if (escalateToDocs) {
           const nextMsg: DocsArchitectTaskMessage = {
             moduleId: mod.id,
             projectName: mod.projectName,
-            triageReason: 'Escalado desde q.extract.fast',
+            triageReason: 'Escalado determinista AST desde q.extract.fast',
             attempt: 0,
             enqueuedAt: new Date().toISOString(),
           };
@@ -438,15 +664,18 @@ async function runDayMode(
         }
 
         console.log(
-          `[Worker:day:extract] ${mod.chunkName} -> valid=${validation.isValid} (${output.telemetry.durationMs}ms)`
+          `[Worker:day:extract] ${mod.chunkName} -> valid=${validation.isValid}, escalateDocs=${escalateToDocs} (${output.telemetry.durationMs}ms)`
         );
       });
+    } finally {
+      await logRemainingQueueCount(queue, extractQueue);
+      trackInFlight(-1);
     }
-  );
+  });
 
-  await queue.consumeSequential<DocsArchitectTaskMessage>(
-    RABBITMQ_TOPOLOGY.queues.docsArchitect.name,
-    async (payload) => {
+  await queue.consumeSequential<DocsArchitectTaskMessage>(docsQueue, async (payload) => {
+    trackInFlight(1);
+    try {
       await runSerial(async () => {
         const mod = await repo.getModuleById(payload.moduleId);
         if (!mod) return;
@@ -461,12 +690,19 @@ async function runDayMode(
           ragContext,
         });
 
-        const validation = validator.validateStructuredResponse(output.telemetry, output.parsed);
+        const validation = validator.validateStructuredResponse(
+          output.telemetry,
+          output.parsed,
+          {
+            rawResponseHead: output.rawResponseHead,
+            rawResponseTail: output.rawResponseTail,
+          }
+        );
 
         await repo.recordLlmExecution({
           projectName: mod.projectName,
           moduleId: mod.id,
-          queueName: RABBITMQ_TOPOLOGY.queues.docsArchitect.name,
+          queueName: docsQueue,
           telemetry: {
             ...output.telemetry,
             status: validation.isValid ? 'OK' : 'VALIDATION_WARNING',
@@ -487,23 +723,28 @@ async function runDayMode(
           `[Worker:day:architect] ${mod.chunkName} -> valid=${validation.isValid} (${output.telemetry.durationMs}ms)`
         );
       });
+    } finally {
+      await logRemainingQueueCount(queue, docsQueue);
+      trackInFlight(-1);
     }
-  );
+  });
 }
 
 async function runVisionMode(
   ollama: OllamaClient,
   repo: PostgresRepoV2,
   queue: RabbitMQTopology,
-  validator: CodeValidatorService
+  validator: CodeValidatorService,
+  trackInFlight: (delta: number) => void
 ): Promise<void> {
+  const queueName = RABBITMQ_TOPOLOGY.queues.visionOcr.name;
   console.log(
-    `[Worker:vision] Escuchando '${RABBITMQ_TOPOLOGY.queues.visionOcr.name}' (qwen3.5:2b-q4_K_M en espera)...`
+    `[Worker:vision] Escuchando '${queueName}' (qwen3.5:2b-q4_K_M en espera)...`
   );
 
-  await queue.consumeSequential<VisionOcrTaskMessage>(
-    RABBITMQ_TOPOLOGY.queues.visionOcr.name,
-    async (payload) => {
+  await queue.consumeSequential<VisionOcrTaskMessage>(queueName, async (payload) => {
+    trackInFlight(1);
+    try {
       const imagePath = path.resolve(process.cwd(), payload.imagePath);
       const imageBuffer = await fs.readFile(imagePath);
       const imageBase64 = imageBuffer.toString('base64');
@@ -512,12 +753,19 @@ async function runVisionMode(
         ? { imageBase64, routeHint: payload.routeHint }
         : { imageBase64 };
       const output = await ollama.describeUiScreenshot(input);
-      const validation = validator.validateStructuredResponse(output.telemetry, output.parsed);
+      const validation = validator.validateStructuredResponse(
+        output.telemetry,
+        output.parsed,
+        {
+          rawResponseHead: output.rawResponseHead,
+          rawResponseTail: output.rawResponseTail,
+        }
+      );
 
       await repo.recordLlmExecution({
         projectName: payload.projectName,
         visualArtifactId: payload.artifactId,
-        queueName: RABBITMQ_TOPOLOGY.queues.visionOcr.name,
+        queueName,
         telemetry: {
           ...output.telemetry,
           status: validation.isValid ? 'OK' : 'VALIDATION_WARNING',
@@ -544,8 +792,11 @@ async function runVisionMode(
       console.log(
         `[Worker:vision] ${payload.artifactId} -> valid=${validation.isValid} (${output.telemetry.durationMs}ms)`
       );
+    } finally {
+      await logRemainingQueueCount(queue, queueName);
+      trackInFlight(-1);
     }
-  );
+  });
 }
 
 async function runNightlyMode(
@@ -553,15 +804,15 @@ async function runNightlyMode(
   ollama: OllamaClient,
   repo: PostgresRepoV2,
   queue: RabbitMQTopology,
-  validator: CodeValidatorService
+  validator: CodeValidatorService,
+  trackInFlight: (delta: number) => void
 ): Promise<void> {
-  console.log(
-    `[Worker:nightly] Escuchando '${RABBITMQ_TOPOLOGY.queues.reconstructNightly.name}' (qwen2.5-coder:7b)...`
-  );
+  const queueName = RABBITMQ_TOPOLOGY.queues.reconstructNightly.name;
+  console.log(`[Worker:nightly] Escuchando '${queueName}' (qwen2.5-coder:7b)...`);
 
-  await queue.consumeSequential<ReconstructNightlyTaskMessage>(
-    RABBITMQ_TOPOLOGY.queues.reconstructNightly.name,
-    async (payload) => {
+  await queue.consumeSequential<ReconstructNightlyTaskMessage>(queueName, async (payload) => {
+    trackInFlight(1);
+    try {
       const mod = await repo.getModuleById(payload.moduleId);
       if (!mod) return;
 
@@ -584,13 +835,15 @@ async function runNightlyMode(
         astFacts: mod,
         telemetry: output.telemetry,
         parsedJson: output.parsed,
+        rawResponseHead: output.rawResponseHead,
+        rawResponseTail: output.rawResponseTail,
       });
 
       for (const attempt of output.attempts) {
         await repo.recordLlmExecution({
           projectName: mod.projectName,
           moduleId: mod.id,
-          queueName: RABBITMQ_TOPOLOGY.queues.reconstructNightly.name,
+          queueName,
           telemetry: {
             ...attempt,
             status:
@@ -620,13 +873,18 @@ async function runNightlyMode(
       console.log(
         `[Worker:nightly] ${mod.chunkName} -> valid=${validation.isValid} retryCtx=${output.retriedWithExtendedCtx} (${output.telemetry.durationMs}ms)`
       );
+    } finally {
+      await logRemainingQueueCount(queue, queueName);
+      trackInFlight(-1);
     }
-  );
+  });
 }
 
 async function main(): Promise<void> {
   const env = loadEnv();
-  const mode = parseWorkerMode(process.argv.slice(2));
+  const args = process.argv.slice(2);
+  const mode = parseWorkerMode(args);
+  const exitWhenEmpty = args.includes('--exit-when-empty');
   const lockName = lockForMode(mode);
   const ownerId = `${os.hostname()}:${process.pid}:${randomUUID().slice(0, 8)}`;
 
@@ -653,7 +911,7 @@ async function main(): Promise<void> {
   }
 
   console.log(
-    `[Worker:${mode}] Candado '${lockName}' adquirido por ${ownerId} (TTL=${env.pipeline.lockTtlSeconds}s).`
+    `[Worker:${mode}] Candado '${lockName}' adquirido por ${ownerId} (TTL=${env.pipeline.lockTtlSeconds}s, exitWhenEmpty=${exitWhenEmpty}).`
   );
 
   const renewIntervalMs = Math.max(10_000, Math.floor((env.pipeline.lockTtlSeconds * 1000) / 3));
@@ -665,6 +923,11 @@ async function main(): Promise<void> {
   renewTimer.unref();
 
   let stopping = false;
+  let inFlightCount = 0;
+  const trackInFlight = (delta: number): void => {
+    inFlightCount = Math.max(0, inFlightCount + delta);
+  };
+
   let resolveShutdown: (() => void) | null = null;
   const shutdownPromise = new Promise<void>((resolve) => {
     resolveShutdown = resolve;
@@ -684,24 +947,33 @@ async function main(): Promise<void> {
     void handleShutdown('SIGTERM');
   });
 
+  const modeQueues = queuesForMode(mode);
+
   try {
     await queue.connect();
 
     if (mode === 'embed') {
-      await runEmbedMode(env, ollama, repo, queue, () => stopping);
-    } else if (mode === 'triage') {
-      await runTriageMode(ollama, repo, queue, validator);
-      await shutdownPromise;
-      await ollama.unloadModel('triage').catch(() => undefined);
-    } else if (mode === 'day') {
-      await runDayMode(env, ollama, repo, queue, validator);
-      await shutdownPromise;
-    } else if (mode === 'vision') {
-      await runVisionMode(ollama, repo, queue, validator);
-      await shutdownPromise;
-    } else if (mode === 'nightly') {
-      await runNightlyMode(env, ollama, repo, queue, validator);
-      await shutdownPromise;
+      await runEmbedMode(env, ollama, repo, queue, () => stopping, exitWhenEmpty);
+    } else {
+      if (mode === 'triage') {
+        await runTriageMode(ollama, repo, queue, validator, trackInFlight);
+      } else if (mode === 'day') {
+        await runDayMode(env, ollama, repo, queue, validator, trackInFlight);
+      } else if (mode === 'vision') {
+        await runVisionMode(ollama, repo, queue, validator, trackInFlight);
+      } else if (mode === 'nightly') {
+        await runNightlyMode(env, ollama, repo, queue, validator, trackInFlight);
+      }
+
+      if (exitWhenEmpty) {
+        await waitUntilQueuesEmpty(queue, modeQueues, () => inFlightCount, () => stopping);
+      } else {
+        await shutdownPromise;
+      }
+
+      if (mode === 'triage') {
+        await ollama.unloadModel('triage').catch(() => undefined);
+      }
     }
   } finally {
     clearInterval(renewTimer);
@@ -712,7 +984,13 @@ async function main(): Promise<void> {
   }
 }
 
-main().catch((err) => {
-  console.error('[Worker] Error fatal:', err);
-  process.exit(1);
-});
+const isDirectRun =
+  process.argv[1] !== undefined &&
+  path.resolve(process.argv[1]).endsWith(path.join('src', 'workers', 'runWorker.ts'));
+
+if (isDirectRun) {
+  main().catch((err) => {
+    console.error('[Worker] Error fatal:', err);
+    process.exit(1);
+  });
+}

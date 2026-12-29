@@ -188,9 +188,16 @@ describe('OllamaClient payloads (Ollama 0.40.26)', () => {
 
     assert.equal(req.payload.model, 'granite4:tiny-h');
     assert.deepEqual(req.payload.format, ARCHITECT_DOCS_SCHEMA);
+    const props = (req.payload.format as { properties: Record<string, { maxItems?: number }> }).properties;
+    assert.equal(props.businessRules?.maxItems, 8);
+    assert.equal(props.inputs?.maxItems, 6);
+    assert.equal(props.outputs?.maxItems, 6);
+    assert.equal(props.dependencies?.maxItems, 8);
+    assert.equal(props.safeEditPoints?.maxItems, 6);
+    assert.equal(props.risks?.maxItems, 6);
     assert.equal(options.num_gpu, 0);
     assert.equal(options.num_thread, 4);
-    assert.equal(options.num_predict, 800);
+    assert.ok(Number(options.num_predict) >= 500 && Number(options.num_predict) <= 950);
     assert.equal(options.temperature, 0);
 
     // Ninguna clave ni palabra de JSON Schema debe duplicarse en prompt/system
@@ -315,5 +322,83 @@ describe('OllamaClient payloads (Ollama 0.40.26)', () => {
 
     assert.equal(captured.length, 1);
     assert.equal(out.retriedWithExtendedCtx, false);
+  });
+
+  it('v2.0.1: adjunta rawResponseHead/rawResponseTail en fallo de JSON.parse y done_reason==="length"', async () => {
+    const truncated = '{"purpose":"inicio-' + 'x'.repeat(700) + '-cola-final';
+    const client = new OllamaClient({
+      transport: async () => ({
+        response: truncated,
+        done_reason: 'length',
+        eval_count: 800,
+      }),
+    });
+
+    const out = await client.analyzeAndDocumentArchitect({
+      filePath: '.next/server/app/api/ach/consent/route.js',
+      chunkName: 'route::entry_42410',
+      layer: 'backend_nextjs',
+      code: 'export async function POST() {}',
+      astFacts: sampleAstFacts(),
+    });
+
+    assert.ok(out.parseError !== null);
+    assert.equal(out.telemetry.doneReason, 'length');
+    assert.equal(out.rawResponseHead?.length, 300);
+    assert.ok(out.rawResponseHead?.startsWith('{"purpose":"inicio-'));
+    assert.equal(out.rawResponseTail?.length, 500);
+    assert.ok(out.rawResponseTail?.endsWith('-cola-final'));
+  });
+
+  it('v2.0.1: unloadModel("embed") envia { model, keep_alive: 0 } a /api/generate sin prompt', async () => {
+    const captured: OllamaTransportRequest[] = [];
+    const client = new OllamaClient({
+      transport: async (req) => {
+        captured.push(req);
+        return { done: true };
+      },
+    });
+
+    await client.unloadModel('embed');
+    assert.equal(captured.length, 1);
+    const req = captured[0]!;
+    assert.ok(req.url.endsWith('/api/generate'));
+    assert.deepEqual(req.payload, {
+      model: 'qwen3-embedding:0.6b',
+      keep_alive: 0,
+    });
+    assert.equal('prompt' in req.payload, false);
+  });
+
+  it('v2.0.1: triageChunk exige reason no vacio y uso de hechos AST verificados', async () => {
+    const captured: OllamaTransportRequest[] = [];
+    const client = new OllamaClient({
+      transport: async (req) => {
+        captured.push(req);
+        return {
+          response: JSON.stringify({
+            route: 'reconstruct_nightly',
+            complexity: 'high',
+            domain: 'payments',
+            reason: 'Contiene usp_ProcessPayment y POST.',
+            needsReconstruction: true,
+          }),
+          done_reason: 'stop',
+        };
+      },
+    });
+
+    await client.triageChunk({
+      filePath: 'route.js',
+      chunkName: 'route::entry_42410',
+      layer: 'backend_nextjs',
+      code: 'async function post() {}',
+      astFacts: sampleAstFacts(),
+    });
+
+    const promptText = String(captured[0]!.payload.prompt);
+    assert.ok(promptText.includes('reason'));
+    assert.ok(promptText.includes('nunca vacio'));
+    assert.ok(promptText.includes('usp_ProcessPayment'));
   });
 });

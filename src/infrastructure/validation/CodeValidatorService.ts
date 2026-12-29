@@ -52,6 +52,8 @@ export class CodeValidatorService {
     astFacts?: DeterministicAstFacts;
     telemetry?: LlmExecutionTelemetry;
     parsedJson?: unknown;
+    rawResponseHead?: string | undefined;
+    rawResponseTail?: string | undefined;
   }): ValidationReportV2 {
     const syntaxErrors = this.checkTypeScriptSyntax(params.reconstructedTs, params.isReact);
     const missingArtifacts = this.checkPreservedArtifacts(
@@ -85,6 +87,8 @@ export class CodeValidatorService {
       llmErrors: llmValidation.llmErrors,
       repeatedArrayPaths: llmValidation.repeatedArrayPaths,
       warnings,
+      ...(params.rawResponseHead !== undefined ? { rawResponseHead: params.rawResponseHead } : {}),
+      ...(params.rawResponseTail !== undefined ? { rawResponseTail: params.rawResponseTail } : {}),
     };
   }
 
@@ -93,7 +97,8 @@ export class CodeValidatorService {
    */
   validateStructuredResponse(
     telemetry: LlmExecutionTelemetry,
-    parsedJson: unknown
+    parsedJson: unknown,
+    rawDiagnostics?: { rawResponseHead?: string | undefined; rawResponseTail?: string | undefined }
   ): ValidationReportV2 {
     const { llmErrors, repeatedArrayPaths } = this.validateLlmResponse(telemetry, parsedJson);
 
@@ -105,6 +110,12 @@ export class CodeValidatorService {
       llmErrors,
       repeatedArrayPaths,
       warnings: [],
+      ...(rawDiagnostics?.rawResponseHead !== undefined
+        ? { rawResponseHead: rawDiagnostics.rawResponseHead }
+        : {}),
+      ...(rawDiagnostics?.rawResponseTail !== undefined
+        ? { rawResponseTail: rawDiagnostics.rawResponseTail }
+        : {}),
     };
   }
 

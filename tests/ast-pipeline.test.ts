@@ -196,4 +196,148 @@ describe('AstParserService + AstMetadataExtractor', () => {
     assert.equal(chunks.length, 1);
     assert.ok(chunks[0]!.astMetadata.headerContext.length <= 650);
   });
+
+  it('v2.0.1: desempaqueta IIFE Webpack server de Next.js, filtra shims/stubs y builtins Node', async () => {
+    const webpackRoute = `
+      (() => {
+        var a = {};
+        a.id = 6217;
+        a.ids = [6217];
+        a.modules = {
+          261: a => { "use strict"; a.exports = require("next/dist/shared/lib/router/utils/app-paths"); },
+          1708: a => { "use strict"; a.exports = require("node:process"); },
+          91645: a => { "use strict"; a.exports = require("net"); },
+          99001: a => { "use strict"; a.exports = require("events"); },
+          99002: a => { "use strict"; a.exports = require("tty"); },
+          42410: (a, b, c) => {
+            "use strict";
+            c.r(b);
+            c.d(b, { POST: () => handleConsent });
+            const appPaths = c(261);
+            const proc = c(1708);
+            const netMod = c(91645);
+            const ev = c(99001);
+            const ttyMod = c(99002);
+            const { NextResponse } = require("next/server");
+            const sql = require("mssql");
+            async function handleConsent(req) {
+              try {
+                const body = await req.json();
+                if (!body.accountId) {
+                  return NextResponse.json({ error: "missing" }, { status: 400 });
+                }
+                const pool = await sql.connect(proc.env.SQL_CONN);
+                await pool.request().execute("usp_ach_consent_log_create");
+                await pool.request().execute("usp_ach_debit_info_tmp_create");
+                return NextResponse.json({ ok: true, appPaths, netMod, ev, ttyMod }, { status: 200 });
+              } catch (err) {
+                return NextResponse.json({ error: "fail" }, { status: 500 });
+              }
+            }
+          },
+          96487: () => {}
+        };
+        var b = require("../../../../webpack-runtime.js");
+        b.C(a);
+        var c = b.X(0, [5873, 1223], () => b(b.s = 42410));
+        module.exports = c;
+      })();
+    `;
+
+    const chunks = await astService.parseCode(
+      webpackRoute,
+      '.next/server/app/api/ach/consent/route.js',
+      'auto'
+    );
+
+    assert.equal(chunks.length, 1);
+    const entry = chunks[0]!;
+    assert.equal(entry.chunkName, 'route::entry_42410');
+    assert.equal(entry.status, 'AST_EXTRACTED');
+    assert.equal(entry.astMetadata.webpackChunkId, 6217);
+    assert.equal(entry.astMetadata.webpackModuleId, 42410);
+    assert.equal(entry.astMetadata.entryModuleId, 42410);
+    assert.deepEqual(entry.astMetadata.externalChunkIds, [5873, 1223]);
+    assert.equal(entry.astMetadata.skippedShimCount, 5);
+    assert.equal(entry.astMetadata.skippedStubCount, 1);
+    assert.ok(entry.astMetadata.headerContext.includes('261 => "next/dist/shared/lib/router/utils/app-paths"'));
+    assert.ok(entry.astMetadata.headerContext.includes('1708 => "node:process"'));
+    assert.ok(entry.astHttpMethods.includes('POST'));
+    assert.ok(entry.astSqlArtifacts.usesMssql);
+    assert.ok(entry.astSqlArtifacts.storedProcedures.includes('usp_ach_consent_log_create'));
+    assert.ok(entry.astSqlArtifacts.storedProcedures.includes('usp_ach_debit_info_tmp_create'));
+    assert.ok(entry.astLiterals.httpStatuses.includes(400));
+    assert.ok(entry.astLiterals.httpStatuses.includes(500));
+
+    // Builtins de Node excluidos de npmPackages y registrados aparte en nodeBuiltins
+    for (const builtin of ['net', 'events', 'process', 'tty']) {
+      assert.equal(entry.astLiterals.npmPackages.includes(builtin), false, `No debe incluir ${builtin} en npmPackages`);
+    }
+    assert.ok(entry.astMetadata.nodeBuiltins?.includes('net'));
+    assert.ok(entry.astMetadata.nodeBuiltins?.includes('process'));
+    assert.ok(entry.astLiterals.npmPackages.includes('mssql'));
+    assert.ok(entry.astLiterals.npmPackages.includes('next'));
+
+    // Verifica que shims y stubs no se emitieron como chunks
+    assert.equal(chunks.some((c) => /261|1708|91645|96487/.test(c.chunkName)), false);
+  });
+
+  it('v2.0.1: IIFE Webpack solo con shims/stubs se marca como SKIPPED_RUNTIME', async () => {
+    const runtimeOnly = `
+      (() => {
+        var a = {};
+        a.id = 100;
+        a.modules = {
+          1: a => { "use strict"; a.exports = require("node:fs"); },
+          2: () => {}
+        };
+        module.exports = a;
+      })();
+    `;
+    const chunks = await astService.parseCode(runtimeOnly, 'runtime-only.js', 'backend_nextjs');
+    assert.equal(chunks.length, 1);
+    assert.equal(chunks[0]!.status, 'SKIPPED_RUNTIME');
+    assert.equal(chunks[0]!.astMetadata.isRuntimeBoilerplate, true);
+    assert.equal(chunks[0]!.astMetadata.skippedShimCount, 1);
+    assert.equal(chunks[0]!.astMetadata.skippedStubCount, 1);
+  });
+
+  it('v2.0.1: modulo Webpack real grande se divide con chunking jerarquico y conserva webpackMeta', async () => {
+    const repeated = Array.from(
+      { length: 45 },
+      (_, i) => `const check_${i} = validateConsentField(payload.field_${i}, "consent_rule_${i}");`
+    ).join('\n');
+
+    const bigWebpack = `
+      (() => {
+        var a = {};
+        a.id = 777;
+        a.modules = {
+          10: a => { "use strict"; a.exports = require("mssql"); },
+          55: (a, b, c) => {
+            "use strict";
+            c.d(b, { POST: () => postHandler });
+            const sql = c(10);
+            async function postHandler(payload) {
+              ${repeated}
+              return sql.request().execute("usp_ach_big");
+            }
+          }
+        };
+        var r = require("./webpack-runtime.js");
+        module.exports = r.X(0, [111, 222], () => r(r.s = 55));
+      })();
+    `;
+
+    const chunks = await astService.parseCode(
+      bigWebpack,
+      '.next/server/app/api/ach/big/route.js',
+      'auto'
+    );
+    assert.ok(chunks.length >= 2);
+    assert.ok(chunks.every((ch) => ch.astMetadata.webpackChunkId === 777));
+    assert.ok(chunks.every((ch) => ch.astMetadata.entryModuleId === 55));
+    assert.ok(chunks.some((ch) => ch.chunkName.startsWith('route::entry_55::postHandler')));
+    assert.ok(chunks.every((ch) => ch.rawAstCode.length <= 2000));
+  });
 });

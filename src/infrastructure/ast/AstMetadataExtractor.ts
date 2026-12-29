@@ -1,4 +1,5 @@
 // src/infrastructure/ast/AstMetadataExtractor.ts
+import { builtinModules } from 'node:module';
 import * as parser from '@babel/parser';
 import _traverse from '@babel/traverse';
 import type {
@@ -17,6 +18,20 @@ const traverse =
 export type ParsedAst = ReturnType<typeof parser.parse>;
 
 const HTTP_METHODS = new Set(['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'HEAD', 'OPTIONS']);
+
+const NODE_BUILTINS = new Set<string>();
+for (const mod of builtinModules) {
+  NODE_BUILTINS.add(mod);
+  NODE_BUILTINS.add(mod.startsWith('node:') ? mod.slice(5) : `node:${mod}`);
+}
+
+export function isNodeBuiltin(specifier: string): boolean {
+  if (!specifier) return false;
+  if (specifier.startsWith('node:')) return true;
+  if (NODE_BUILTINS.has(specifier)) return true;
+  const base = specifier.split('/')[0];
+  return base !== undefined && NODE_BUILTINS.has(base) && !specifier.startsWith('@');
+}
 
 const KNOWN_HTTP_HEADERS = new Set([
   'x-forwarded-for',
@@ -59,6 +74,7 @@ const RUNTIME_FILE_PATTERNS = [
   /webpack-[a-f0-9]+\.[cm]?js$/i,
   /polyfills-[a-f0-9]+\.[cm]?js$/i,
   /framework-[a-f0-9]+\.[cm]?js$/i,
+  /main-app-[a-f0-9]+\.[cm]?js$/i,
 ];
 
 const BUSINESS_LOGIC_PATTERNS = [
@@ -80,6 +96,15 @@ const BUSINESS_LOGIC_PATTERNS = [
 
 const MSSQL_TYPE_PATTERN = /\b(NVarChar|VarChar|Int|BigInt|Bit|Decimal|DateTime|UniqueIdentifier)\b/;
 
+export interface WebpackChunkMetadata {
+  webpackChunkId?: number | string | null;
+  webpackModuleId?: number | string | null;
+  entryModuleId?: number | string | null;
+  externalChunkIds?: number[];
+  skippedShimCount?: number;
+  skippedStubCount?: number;
+}
+
 export interface ExtractMetadataOptions {
   filePath: string;
   layer?: AppLayer;
@@ -87,6 +112,9 @@ export interface ExtractMetadataOptions {
   isIndivisible?: boolean;
   fileHasUseClient?: boolean;
   fileHasUseServer?: boolean;
+  extraRequires?: string[];
+  forceRuntimeBoilerplate?: boolean;
+  webpackMeta?: WebpackChunkMetadata;
 }
 
 export function estimateTokens(text: string): number {
@@ -116,7 +144,6 @@ export function detectRuntimeBoilerplate(code: string, filePath: string): boolea
     }
   }
 
-  // Un solo marcador especifico de runtime de Next.js/OTel o multiples genericos
   if (
     code.includes('AppRouteRouteModule') ||
     code.includes('NodeNextRequest') ||
@@ -132,12 +159,10 @@ export function detectRuntimeBoilerplate(code: string, filePath: string): boolea
 }
 
 function normalizePackageName(specifier: string): string | null {
-  if (
-    !specifier ||
-    specifier.startsWith('.') ||
-    specifier.startsWith('/') ||
-    specifier.startsWith('node:')
-  ) {
+  if (!specifier || specifier.startsWith('.') || specifier.startsWith('/')) {
+    return null;
+  }
+  if (isNodeBuiltin(specifier)) {
     return null;
   }
 
@@ -146,6 +171,23 @@ function normalizePackageName(specifier: string): string | null {
     return `${parts[0]}/${parts[1]}`;
   }
   return parts[0] ?? null;
+}
+
+function recordImportSpecifier(
+  spec: string,
+  imports: Set<string>,
+  npmPackages: Set<string>,
+  nodeBuiltins: Set<string>,
+  usesMssqlRef: { value: boolean }
+): void {
+  imports.add(spec);
+  if (isNodeBuiltin(spec)) {
+    nodeBuiltins.add(spec.startsWith('node:') ? spec.slice(5) : spec);
+    return;
+  }
+  const pkg = normalizePackageName(spec);
+  if (pkg) npmPackages.add(pkg);
+  if (pkg === 'mssql' || spec === 'mssql') usesMssqlRef.value = true;
 }
 
 function deriveRoutesFromFilePath(filePath: string): string[] {
@@ -267,6 +309,27 @@ function sorted(set: Set<string>): string[] {
   return [...set].sort((a, b) => a.localeCompare(b));
 }
 
+function attachOptionalMetadata(
+  base: AstMetadata,
+  nodeBuiltins: Set<string>,
+  webpackMeta?: WebpackChunkMetadata
+): AstMetadata {
+  const result: AstMetadata = { ...base };
+  const sortedBuiltins = sorted(nodeBuiltins);
+  if (sortedBuiltins.length > 0) {
+    result.nodeBuiltins = sortedBuiltins;
+  }
+  if (webpackMeta) {
+    if (webpackMeta.webpackChunkId !== undefined) result.webpackChunkId = webpackMeta.webpackChunkId;
+    if (webpackMeta.webpackModuleId !== undefined) result.webpackModuleId = webpackMeta.webpackModuleId;
+    if (webpackMeta.entryModuleId !== undefined) result.entryModuleId = webpackMeta.entryModuleId;
+    if (webpackMeta.externalChunkIds !== undefined) result.externalChunkIds = webpackMeta.externalChunkIds;
+    if (webpackMeta.skippedShimCount !== undefined) result.skippedShimCount = webpackMeta.skippedShimCount;
+    if (webpackMeta.skippedStubCount !== undefined) result.skippedStubCount = webpackMeta.skippedStubCount;
+  }
+  return result;
+}
+
 export class AstMetadataExtractor {
   /**
    * Extrae hechos 100% deterministas via Babel ANTES de invocar Ollama.
@@ -279,7 +342,6 @@ export class AstMetadataExtractor {
         plugins: ['jsx', 'typescript', 'decorators-legacy'],
       });
     } catch {
-      // Fallback para fragmentos parciales (por ejemplo __part2 de un bloque grande)
       const wrapped = `function __df_partial__() {\n${code}\n}`;
       try {
         ast = parser.parse(wrapped, {
@@ -312,6 +374,7 @@ export class AstMetadataExtractor {
     const queues = new Set<string>();
     const urls = new Set<string>();
     const npmPackages = new Set<string>();
+    const nodeBuiltins = new Set<string>();
     const httpStatuses = new Set<number>();
     const headers = new Set<string>();
 
@@ -321,6 +384,13 @@ export class AstMetadataExtractor {
     let hasJsx = false;
     let isClientComponent = Boolean(options.fileHasUseClient);
     let hasUseServer = Boolean(options.fileHasUseServer);
+
+    // Registrar requires resueltos desde shims Webpack para el modulo actual
+    if (options.extraRequires) {
+      for (const spec of options.extraRequires) {
+        recordImportSpecifier(spec, imports, npmPackages, nodeBuiltins, usesMssqlRef);
+      }
+    }
 
     for (const directive of ast.program.directives) {
       if (directive.value.value === 'use client') isClientComponent = true;
@@ -351,13 +421,33 @@ export class AstMetadataExtractor {
       extractSqlFromStringLiteral(value, storedProcedures, sqlVerbs, sqlTables, usesMssqlRef);
     };
 
+    const collectObjectExportMethods = (objExpr: {
+      properties: Array<{ type: string; key?: unknown }>;
+    }): void => {
+      for (const prop of objExpr.properties) {
+        if (prop.type === 'ObjectProperty' || prop.type === 'ObjectMethod') {
+          const keyName = getPropertyKeyName(
+            prop.key as { type: string; name?: string; value?: string | number }
+          );
+          if (keyName) {
+            exports.add(keyName);
+            if (HTTP_METHODS.has(keyName)) {
+              httpMethods.add(keyName);
+            }
+          }
+        }
+      }
+    };
+
     traverse(ast, {
       ImportDeclaration(nodePath) {
-        const src = nodePath.node.source.value;
-        imports.add(src);
-        const pkg = normalizePackageName(src);
-        if (pkg) npmPackages.add(pkg);
-        if (src === 'mssql') usesMssqlRef.value = true;
+        recordImportSpecifier(
+          nodePath.node.source.value,
+          imports,
+          npmPackages,
+          nodeBuiltins,
+          usesMssqlRef
+        );
       },
 
       ExportNamedDeclaration(nodePath) {
@@ -474,9 +564,20 @@ export class AstMetadataExtractor {
 
       AssignmentExpression(nodePath) {
         const left = nodePath.node.left;
+        const right = nodePath.node.right;
         if (left.type !== 'MemberExpression') return;
 
-        // module.exports = ... / module.exports.GET = ... / exports.POST = ...
+        // module.exports = { POST: ..., GET: ... } o a.exports = { ... }
+        if (
+          left.property.type === 'Identifier' &&
+          left.property.name === 'exports' &&
+          right.type === 'ObjectExpression'
+        ) {
+          collectObjectExportMethods(right);
+          return;
+        }
+
+        // exports.POST = ... / module.exports.GET = ...
         if (
           left.object.type === 'Identifier' &&
           left.object.name === 'exports' &&
@@ -534,6 +635,7 @@ export class AstMetadataExtractor {
       CallExpression(nodePath) {
         const callee = nodePath.node.callee;
         const firstArg = nodePath.node.arguments[0];
+        const secondArg = nodePath.node.arguments[1];
 
         let calledName: string | null = null;
         if (callee.type === 'Identifier') {
@@ -544,13 +646,24 @@ export class AstMetadataExtractor {
 
         if (!calledName) return;
 
+        // Webpack export helper: `<rt>.d(<exports>, { POST: () => ..., GET: () => ... })`
+        if (
+          calledName === 'd' &&
+          callee.type === 'MemberExpression' &&
+          secondArg?.type === 'ObjectExpression'
+        ) {
+          collectObjectExportMethods(secondArg);
+        }
+
         // require('pkg')
         if (calledName === 'require' && firstArg?.type === 'StringLiteral') {
-          const spec = firstArg.value;
-          imports.add(spec);
-          const pkg = normalizePackageName(spec);
-          if (pkg) npmPackages.add(pkg);
-          if (spec === 'mssql') usesMssqlRef.value = true;
+          recordImportSpecifier(
+            firstArg.value,
+            imports,
+            npmPackages,
+            nodeBuiltins,
+            usesMssqlRef
+          );
         }
 
         // React runtime sin JSX literal
@@ -568,7 +681,7 @@ export class AstMetadataExtractor {
           hooks.add(calledName);
         }
 
-        // MSSQL .execute('usp_...') / .request() / .input(...)
+        // MSSQL .execute('usp_...') / .request()
         if (calledName === 'execute' && firstArg?.type === 'StringLiteral') {
           storedProcedures.add(firstArg.value);
           sqlVerbs.add('EXEC');
@@ -607,7 +720,6 @@ export class AstMetadataExtractor {
       },
     });
 
-    // Complemento por regex para hooks/metodos en bundles compilados
     if (!hasJsx && nodeContainsJsx(code)) {
       hasJsx = true;
     }
@@ -619,7 +731,10 @@ export class AstMetadataExtractor {
       options.layer === 'backend_nextjs';
 
     const isServerComponent = !isClientComponent && (hasUseServer || isServerPath);
-    const isRuntimeBoilerplate = detectRuntimeBoilerplate(code, options.filePath);
+    const isRuntimeBoilerplate =
+      options.forceRuntimeBoilerplate === true
+        ? true
+        : detectRuntimeBoilerplate(code, options.filePath);
 
     const astReactMeta: AstReactMeta = {
       isClientComponent,
@@ -645,14 +760,18 @@ export class AstMetadataExtractor {
       headers: sorted(headers),
     };
 
-    const astMetadata: AstMetadata = {
-      hasAsync,
-      hasTryCatch,
-      isRuntimeBoilerplate,
-      headerContext: options.headerContext ?? '',
-      tokenEstimate: estimateTokens(code),
-      isIndivisible: Boolean(options.isIndivisible),
-    };
+    const astMetadata = attachOptionalMetadata(
+      {
+        hasAsync,
+        hasTryCatch,
+        isRuntimeBoilerplate,
+        headerContext: options.headerContext ?? '',
+        tokenEstimate: estimateTokens(code),
+        isIndivisible: Boolean(options.isIndivisible),
+      },
+      nodeBuiltins,
+      options.webpackMeta
+    );
 
     return {
       astImports: sorted(imports),
@@ -672,6 +791,7 @@ export class AstMetadataExtractor {
   ): DeterministicAstFacts {
     const imports = new Set<string>();
     const npmPackages = new Set<string>();
+    const nodeBuiltins = new Set<string>();
     const storedProcedures = new Set<string>();
     const verbs = new Set<string>();
     const tables = new Set<string>();
@@ -679,11 +799,15 @@ export class AstMetadataExtractor {
     const envVars = new Set<string>();
     const usesMssqlRef = { value: /\bmssql\b/.test(code) };
 
+    if (options.extraRequires) {
+      for (const spec of options.extraRequires) {
+        recordImportSpecifier(spec, imports, npmPackages, nodeBuiltins, usesMssqlRef);
+      }
+    }
+
     for (const m of code.matchAll(/require\(\s*['"]([^'"]+)['"]\s*\)/g)) {
       if (m[1]) {
-        imports.add(m[1]);
-        const pkg = normalizePackageName(m[1]);
-        if (pkg) npmPackages.add(pkg);
+        recordImportSpecifier(m[1], imports, npmPackages, nodeBuiltins, usesMssqlRef);
       }
     }
 
@@ -727,14 +851,21 @@ export class AstMetadataExtractor {
         httpStatuses: [...httpStatuses].sort((a, b) => a - b),
         headers: [],
       },
-      astMetadata: {
-        hasAsync: /\basync\b/.test(code),
-        hasTryCatch: /\btry\s*\{/.test(code),
-        isRuntimeBoilerplate: detectRuntimeBoilerplate(code, options.filePath),
-        headerContext: options.headerContext ?? '',
-        tokenEstimate: estimateTokens(code),
-        isIndivisible: Boolean(options.isIndivisible),
-      },
+      astMetadata: attachOptionalMetadata(
+        {
+          hasAsync: /\basync\b/.test(code),
+          hasTryCatch: /\btry\s*\{/.test(code),
+          isRuntimeBoilerplate:
+            options.forceRuntimeBoilerplate === true
+              ? true
+              : detectRuntimeBoilerplate(code, options.filePath),
+          headerContext: options.headerContext ?? '',
+          tokenEstimate: estimateTokens(code),
+          isIndivisible: Boolean(options.isIndivisible),
+        },
+        nodeBuiltins,
+        options.webpackMeta
+      ),
     };
   }
 }

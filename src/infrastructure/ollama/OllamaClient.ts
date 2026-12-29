@@ -75,16 +75,30 @@ export interface EmbedBatchOutput {
   telemetry: LlmExecutionTelemetry;
 }
 
+export interface RawResponseDiagnostics {
+  rawResponseHead: string;
+  rawResponseTail: string;
+}
+
 export interface StructuredLlmOutput<T> {
   rawText: string;
   parsed: T | null;
   parseError: string | null;
   telemetry: LlmExecutionTelemetry;
+  rawResponseHead?: string;
+  rawResponseTail?: string;
 }
 
 export interface NightlyReconstructionOutput extends StructuredLlmOutput<NightlyReconstructionResult> {
   attempts: LlmExecutionTelemetry[];
   retriedWithExtendedCtx: boolean;
+}
+
+function buildRawDiagnostics(rawText: string): RawResponseDiagnostics {
+  return {
+    rawResponseHead: rawText.slice(0, 300),
+    rawResponseTail: rawText.length > 500 ? rawText.slice(-500) : rawText,
+  };
 }
 
 function clamp(value: number, min: number, max: number): number {
@@ -283,22 +297,13 @@ export class OllamaClient {
   }
 
   /**
-   * Descarga explicitamente un modelo de VRAM/RAM (`keep_alive: 0`).
+   * Descarga explicitamente un modelo de VRAM/RAM usando POST /api/generate `{ model, keep_alive: 0 }` sin `prompt`.
    */
   async unloadModel(role: 'embed' | 'triage'): Promise<void> {
-    if (role === 'embed') {
-      await this.transport({
-        url: `${this.baseUrl}/api/embed`,
-        payload: { model: this.models.embed, input: [], keep_alive: 0 },
-        stream: false,
-        timeoutMs: 30_000,
-      });
-      return;
-    }
-
+    const modelName = role === 'embed' ? this.models.embed : this.models.triage;
     await this.transport({
       url: `${this.baseUrl}/api/generate`,
-      payload: { model: this.models.triage, prompt: '', keep_alive: 0, stream: false },
+      payload: { model: modelName, keep_alive: 0 },
       stream: false,
       timeoutMs: 30_000,
     });
@@ -311,10 +316,11 @@ export class OllamaClient {
     const profile = MODEL_PROFILES.triage;
     const prompt = [
       `Archivo: ${input.filePath} | Fragmento: ${input.chunkName} | Capa: ${input.layer}`,
-      'Hechos AST verificados:',
+      'Hechos AST verificados (usa estos datos de rutas, SQL, stored procedures y paquetes como fuente confiable):',
       formatVerifiedAstContext(input.astFacts),
       'Codigo:',
       input.code,
+      'Devuelve el JSON de clasificacion con un `reason` breve en espanol (nunca vacio).',
     ].join('\n\n');
 
     const payload: Record<string, unknown> = {
@@ -429,12 +435,17 @@ export class OllamaClient {
       sections.push('Contexto relacionado:', rag);
     }
     sections.push('Codigo:', input.code);
-    sections.push('Documenta este modulo en espanol de forma concisa.');
+    sections.push('Documenta este modulo en espanol de forma ultra concisa.');
+    const prompt = sections.join('\n\n');
+    const estimatedPromptTokens = estimateTokens(
+      `${FIXED_SYSTEM_PROMPTS.architect}\n${prompt}`
+    );
+    const dynamicPredict = clamp(this.defaultNumCtx - estimatedPromptTokens - 64, 500, 950);
 
     const payload: Record<string, unknown> = {
       model: this.models.architect,
       system: FIXED_SYSTEM_PROMPTS.architect,
-      prompt: sections.join('\n\n'),
+      prompt,
       format: ARCHITECT_DOCS_SCHEMA,
       stream: true,
       keep_alive: profile.keepAlive,
@@ -442,7 +453,7 @@ export class OllamaClient {
         num_gpu: 0,
         num_thread: this.numThread,
         num_ctx: this.defaultNumCtx,
-        num_predict: 800,
+        num_predict: dynamicPredict,
         temperature: 0,
       },
     };
@@ -453,7 +464,7 @@ export class OllamaClient {
       modelName: this.models.architect,
       taskType: 'docs_architect',
       numCtx: this.defaultNumCtx,
-      numPredict: 800,
+      numPredict: dynamicPredict,
       numGpu: 0,
       isRetry: false,
     });
@@ -597,6 +608,16 @@ export class OllamaClient {
     isRetry: boolean;
     normalize?: (parsed: Partial<T>) => T;
   }): Promise<StructuredLlmOutput<T>> {
+    const promptText = `${String(params.payload.system ?? '')}\n${String(params.payload.prompt ?? '')}`;
+    const estimatedPromptTokens = estimateTokens(promptText);
+    const reservedPredict = params.numPredict ?? 300;
+    const safePromptLimit = Math.max(256, params.numCtx - reservedPredict);
+    if (estimatedPromptTokens > safePromptLimit) {
+      console.warn(
+        `[Ollama] ADVERTENCIA: prompt estimado (~${estimatedPromptTokens} tokens) excede margen seguro (${safePromptLimit}) de num_ctx=${params.numCtx} para ${params.modelName}; Ollama puede truncar.`
+      );
+    }
+
     const start = Date.now();
     const raw = await this.transport({
       url: `${this.baseUrl}/api/generate`,
@@ -615,6 +636,7 @@ export class OllamaClient {
 
     const doneReason = raw.done_reason ?? null;
     const hasWarning = jsonResult.parseError !== null || doneReason !== 'stop';
+    const diagnostics = hasWarning ? buildRawDiagnostics(rawText) : undefined;
 
     const telemetry: LlmExecutionTelemetry = {
       modelName: params.modelName,
@@ -638,6 +660,12 @@ export class OllamaClient {
       parsed,
       parseError: jsonResult.parseError,
       telemetry,
+      ...(diagnostics
+        ? {
+            rawResponseHead: diagnostics.rawResponseHead,
+            rawResponseTail: diagnostics.rawResponseTail,
+          }
+        : {}),
     };
   }
 

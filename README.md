@@ -1,4 +1,4 @@
-# decompiler-factory v2.0.0
+# decompiler-factory v2.0.1
 
 Pipeline local de ingeniería inversa AST + RAG + Ollama `0.40.26` multi-modelo para la aplicación **epay** (Next.js `^15.5.12` + React `^19.1.0` compilado en modo standalone, **sin source maps `.map`**).
 
@@ -93,20 +93,25 @@ Todas las colas son durables, consumen con `prefetch(1)` y aplican hasta `QUEUE_
    npm run typecheck
    npm test
    ```
-5. **Ejecutar ingesta (AST determinista + cola `q.embed`):**
+5. **Ejecutar ingesta (AST determinista + desempaquetado Webpack server + cola `q.embed`):**
    ```bash
+   # Paso previo seguro: inspeccionar fragmentos sin conectar a PG/RabbitMQ
+   npm run ingest -- prueba-api --dry-run
+
+   # Acepta ruta relativa (`prueba-api`), con prefijo (`input/prueba-api`, `./input/prueba-api`) o absoluta
    npm run ingest -- epay/.next/server/app --project=epay --layer=backend_nextjs
    npm run ingest -- epay/.next/static/chunks --project=epay --layer=frontend_react --bundle
    ```
+   *(Flags soportados: `--project=<nombre>`, `--layer=auto|backend_nextjs|frontend_react|shared`, `--bundle`, `--force`, `--dry-run`).*
 6. **Ejecutar workers respetando candados `gpu-slot` / `cpu-slot`:**
    ```bash
-   # GPU 940M (uno a la vez)
-   npm run worker -- --mode=embed
-   npm run worker -- --mode=triage
+   # GPU 940M (uno a la vez; --exit-when-empty libera candado y descarga el modelo al vaciar la cola)
+   npm run worker -- --mode=embed --exit-when-empty
+   npm run worker -- --mode=triage --exit-when-empty
 
    # CPU/RAM (uno a la vez; nunca day + nightly simultáneos)
-   npm run worker -- --mode=day
-   npm run worker -- --mode=nightly
+   npm run worker -- --mode=day --exit-when-empty
+   npm run worker -- --mode=nightly --exit-when-empty
    npm run worker -- --mode=vision   # en espera de capturas UI
    ```
 7. **Ensamblar candidatos reconstruidos:**
@@ -122,5 +127,6 @@ Todas las colas son durables, consumen con `prefetch(1)` y aplican hasta `QUEUE_
 
 - [docs/versions/v1.0.0.md](docs/versions/v1.0.0.md) — Histórico inmutable v1.0.0
 - [docs/versions/v1.1.0.md](docs/versions/v1.1.0.md) — Histórico inmutable v1.1.0 (estabilización previa a v2)
-- [docs/versions/v2.0.0.md](docs/versions/v2.0.0.md) — Histórico inmutable v2.0.0 (migración actual)
+- [docs/versions/v2.0.0.md](docs/versions/v2.0.0.md) — Histórico inmutable v2.0.0 (migración base)
+- [docs/versions/v2.0.1.md](docs/versions/v2.0.1.md) — Histórico inmutable v2.0.1 (desempaquetador Webpack server, enrutamiento híbrido AST y operación CLI)
 - [docs/sync/LATEST_HANDOFF.md](docs/sync/LATEST_HANDOFF.md) — Reporte mutable de sincronización Gemini ↔ Antigravity

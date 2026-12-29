@@ -55,12 +55,12 @@ export const ARCHITECT_DOCS_SCHEMA: Record<string, unknown> = {
   ],
   properties: {
     purpose: { type: 'string' },
-    businessRules: { type: 'array', items: { type: 'string' } },
-    inputs: { type: 'array', items: { type: 'string' } },
-    outputs: { type: 'array', items: { type: 'string' } },
-    dependencies: { type: 'array', items: { type: 'string' } },
-    safeEditPoints: { type: 'array', items: { type: 'string' } },
-    risks: { type: 'array', items: { type: 'string' } },
+    businessRules: { type: 'array', maxItems: 8, items: { type: 'string' } },
+    inputs: { type: 'array', maxItems: 6, items: { type: 'string' } },
+    outputs: { type: 'array', maxItems: 6, items: { type: 'string' } },
+    dependencies: { type: 'array', maxItems: 8, items: { type: 'string' } },
+    safeEditPoints: { type: 'array', maxItems: 6, items: { type: 'string' } },
+    risks: { type: 'array', maxItems: 6, items: { type: 'string' } },
   },
 };
 
@@ -157,14 +157,14 @@ export const MODEL_PROFILES: Record<ModelRole, ModelProfile> = {
     numGpu: 0,
     numThread: 4,
     numCtx: 2048,
-    numPredict: 800,
+    numPredict: 950,
     temperature: 0,
     thinkAtRoot: null,
     format: ARCHITECT_DOCS_SCHEMA,
     keepAlive: '2m',
     embeddingDimensions: null,
     benchmarkedSeconds: 78.75,
-    notes: '~4.2 GB; CPU/RAM num_gpu=0; schema SOLO en format (jamás duplicar en prompt).',
+    notes: '~4.2 GB; CPU/RAM num_gpu=0; schema SOLO en format (con maxItems); num_predict dinamico [500..950].',
   },
   nightly: {
     role: 'nightly',
@@ -190,9 +190,9 @@ export const MODEL_PROFILES: Record<ModelRole, ModelProfile> = {
 export const FIXED_SYSTEM_PROMPTS = {
   triage: [
     'Eres un clasificador tecnico para ingenieria inversa de una app Next.js 15 / React 19 (epay).',
-    'Usa los metadatos deterministas del AST como hechos verificados.',
-    'Responde en JSON con claves: route ("extract_fast"|"docs_architect"|"reconstruct_nightly"), complexity ("low"|"medium"|"high"), domain, reason, needsReconstruction (boolean).',
-    'Reglas: usa reconstruct_nightly si hay SQL/mssql/usp_, pagos (stripe/plaid/square), auth/jose/next-auth o logica densa; docs_architect para flujos de negocio medianos; extract_fast para helpers pequenos.',
+    'Usa OBLIGATORIAMENTE los metadatos deterministas del AST (rutas, metodos HTTP, SQL, stored procedures usp_*, paquetes) como hechos verificados.',
+    'Responde en JSON con claves: route ("extract_fast"|"docs_architect"|"reconstruct_nightly"), complexity ("low"|"medium"|"high"), domain, reason (string breve en espanol, nunca vacio), needsReconstruction (boolean).',
+    'Reglas: usa reconstruct_nightly y needsReconstruction=true si hay SQL/mssql/usp_, metodos HTTP, pagos (stripe/plaid/square), auth/jose/next-auth/zod o codigo minificado denso; extract_fast para helpers cortos; docs_architect para flujos medianos sin reconstruccion urgente.',
   ].join('\n'),
 
   fastExtract: [
@@ -205,8 +205,8 @@ export const FIXED_SYSTEM_PROMPTS = {
   // REGLA CRITICA granite4:tiny-h: NO incluir el JSON Schema ni descripciones de campos en el prompt.
   architect: [
     'Eres arquitecto de software senior documentando codigo compilado de Next.js 15 / React 19 (epay).',
-    'Responde en espanol de forma concisa y precisa, basandote unicamente en el codigo y los hechos AST verificados.',
-    'No inventes integraciones ni repitas elementos.',
+    'Responde en espanol ultra conciso (frases cortas, maximo 1 linea por punto), basandote solo en el codigo y los hechos AST verificados.',
+    'No inventes integraciones, no repitas elementos y evita parrafos largos.',
   ].join('\n'),
 
   nightly: [
