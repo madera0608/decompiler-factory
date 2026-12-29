@@ -2,6 +2,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { CodeValidatorService } from '../src/infrastructure/validation/CodeValidatorService.ts';
+import { assembleRowsDeterministically } from '../src/workers/assemble.ts';
 import type { DeterministicAstFacts, LlmExecutionTelemetry } from '../src/domain/types.ts';
 
 function okTelemetry(overrides?: Partial<LlmExecutionTelemetry>): LlmExecutionTelemetry {
@@ -170,5 +171,95 @@ describe('CodeValidatorService', () => {
     const traces = validator.detectMinifiedTraces(ts);
     assert.ok(traces.some((t) => t.includes('(0,')));
     assert.ok(traces.some((t) => t.includes('any')));
+  });
+
+  it('v2.0.3: rechaza reconstructedTs trivial ("typescript")', () => {
+    const report = validator.validateReconstruction({
+      rawAstCode: 'export async function pq(a) { return a; }',
+      reconstructedTs: 'typescript',
+      isReact: false,
+      telemetry: okTelemetry({ modelName: 'qwen2.5-coder:7b', taskType: 'reconstruct_nightly' }),
+    });
+    assert.equal(report.isValid, false);
+    assert.ok(report.syntaxErrors.some((e) => e.toLowerCase().includes('trivial')));
+  });
+
+  it('v2.0.3: rechaza reconstructedTs demasiado corto (<15%) cuando origen > 200 chars', () => {
+    const longRaw = `export async function bigHandler(req) {\n${'  const step = validateField(req);\n'.repeat(12)}\n  return step;\n}`;
+    const shortTs = 'export const x = 1;';
+    const report = validator.validateReconstruction({
+      rawAstCode: longRaw,
+      reconstructedTs: shortTs,
+      isReact: false,
+      telemetry: okTelemetry({ modelName: 'qwen2.5-coder:7b', taskType: 'reconstruct_nightly' }),
+    });
+    assert.equal(report.isValid, false);
+    assert.ok(report.syntaxErrors.some((e) => e.includes('demasiado corta')));
+  });
+
+  it('v2.0.3: acepta reconstruccion real con usp_ach_consent_log_create y usp_ach_debit_info_tmp_create', () => {
+    const rawCode = `
+      const sql = require('mssql');
+      export async function pq(data) {
+        return sql.request().execute('usp_ach_consent_log_create');
+      }
+      export async function zp(data) {
+        return sql.request().execute('usp_ach_debit_info_tmp_create');
+      }
+    `;
+    const reconstructedTs = `
+      import sql from 'mssql';
+      export async function pq(data: Record<string, unknown>) {
+        return sql.request().execute('usp_ach_consent_log_create');
+      }
+      export async function zp(data: Record<string, unknown>) {
+        return sql.request().execute('usp_ach_debit_info_tmp_create');
+      }
+    `;
+    const facts = sqlAstFacts();
+    facts.astSqlArtifacts.storedProcedures = [
+      'usp_ach_consent_log_create',
+      'usp_ach_debit_info_tmp_create',
+    ];
+    facts.astLiterals.npmPackages = ['mssql'];
+    facts.astLiterals.httpStatuses = [];
+
+    const report = validator.validateReconstruction({
+      rawAstCode: rawCode,
+      reconstructedTs,
+      isReact: false,
+      astFacts: facts,
+      telemetry: okTelemetry({ modelName: 'qwen2.5-coder:7b', taskType: 'reconstruct_nightly' }),
+    });
+    assert.equal(report.isValid, true);
+    assert.equal(report.syntaxErrors.length, 0);
+    assert.equal(report.missingArtifacts.length, 0);
+  });
+
+  it('v2.0.3: assembleRowsDeterministically descarta "typescript" trivial y cae a raw_ast_code preservando docs', () => {
+    const units = assembleRowsDeterministically(
+      [
+        {
+          id: 'mod-1',
+          projectName: 'epay',
+          layer: 'backend_nextjs',
+          filePath: '.next/server/app/api/ach/consent/route.js',
+          chunkName: 'route::mod_29465',
+          parentChunkName: null,
+          partIndex: null,
+          partTotal: null,
+          rawAstCode: 'export async function pq() { return 1; }',
+          reconstructedTs: 'typescript',
+          documentationMd: '# route::mod_29465\nDocumentacion real de granite4.',
+          status: 'NEEDS_REVIEW',
+        },
+      ],
+      validator
+    );
+    assert.equal(units.length, 1);
+    assert.equal(units[0]!.sourceKind, 'raw_ast');
+    assert.ok(units[0]!.code.includes('export async function pq()'));
+    assert.ok(units[0]!.code.includes('Fallback a raw_ast_code'));
+    assert.ok(units[0]!.documentationMd?.includes('Documentacion real de granite4.'));
   });
 });

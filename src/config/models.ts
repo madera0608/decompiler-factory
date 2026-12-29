@@ -17,6 +17,7 @@ export interface ModelProfile {
   numPredict: number | null;
   temperature: number | null;
   thinkAtRoot: false | null; // "think": false SIEMPRE en la raiz del body JSON
+  formatMode: 'json' | 'schema' | 'raw_code' | null;
   format: 'json' | Record<string, unknown> | null;
   keepAlive: string | number;
   embeddingDimensions: number | null;
@@ -88,6 +89,7 @@ export const MODEL_PROFILES: Record<ModelRole, ModelProfile> = {
     numPredict: null,
     temperature: null,
     thinkAtRoot: null,
+    formatMode: null,
     format: null,
     keepAlive: '1m',
     embeddingDimensions: 1024,
@@ -106,11 +108,12 @@ export const MODEL_PROFILES: Record<ModelRole, ModelProfile> = {
     numPredict: 300,
     temperature: 0,
     thinkAtRoot: false,
+    formatMode: 'json',
     format: 'json',
     keepAlive: '1m',
     embeddingDimensions: null,
     benchmarkedSeconds: 18.9,
-    notes: '~523 MB; apto 940M; think:false en raiz del JSON; nunca concurrente con embed.',
+    notes: '~523 MB; apto 940M; think:false en raiz del JSON; en v2.0.3 solo corre en chunks ambiguos sin ast_override.',
   },
   fastExtract: {
     role: 'fastExtract',
@@ -124,11 +127,12 @@ export const MODEL_PROFILES: Record<ModelRole, ModelProfile> = {
     numPredict: 700,
     temperature: 0,
     thinkAtRoot: null,
-    format: 'json',
+    formatMode: 'raw_code',
+    format: null,
     keepAlive: '2m',
     embeddingDimensions: null,
     benchmarkedSeconds: 45.24,
-    notes: '~986 MB; CPU/RAM forzado num_gpu=0; desofuscacion rapida y extractos.',
+    notes: '~986 MB; CPU/RAM num_gpu=0; v2.0.3 emite TypeScript directo (raw_code) para handlers cortos/medianos.',
   },
   vision: {
     role: 'vision',
@@ -142,6 +146,7 @@ export const MODEL_PROFILES: Record<ModelRole, ModelProfile> = {
     numPredict: 250,
     temperature: 0,
     thinkAtRoot: false,
+    formatMode: 'json',
     format: 'json',
     keepAlive: '1m',
     embeddingDimensions: null,
@@ -160,6 +165,7 @@ export const MODEL_PROFILES: Record<ModelRole, ModelProfile> = {
     numPredict: 950,
     temperature: 0,
     thinkAtRoot: null,
+    formatMode: 'schema',
     format: ARCHITECT_DOCS_SCHEMA,
     keepAlive: '2m',
     embeddingDimensions: null,
@@ -178,11 +184,12 @@ export const MODEL_PROFILES: Record<ModelRole, ModelProfile> = {
     numPredict: 900,
     temperature: 0,
     thinkAtRoot: null,
-    format: NIGHTLY_RECONSTRUCT_SCHEMA,
+    formatMode: 'raw_code',
+    format: null,
     keepAlive: '2m',
     embeddingDimensions: null,
     benchmarkedSeconds: 179.75,
-    notes: '~4.7 GB; CPU/RAM num_gpu=0; lotes nocturnos; nunca simultaneo con granite4:tiny-h.',
+    notes: '~4.7 GB; CPU/RAM num_gpu=0; v2.0.3 salida directa raw_code sin JSON Schema (100% eval_count a TS).',
   },
 };
 
@@ -202,18 +209,29 @@ export const FIXED_SYSTEM_PROMPTS = {
     'No omitas SQL, stored procedures, pasarelas ni codigos HTTP.',
   ].join('\n'),
 
+  fastReconstruct: [
+    'Eres un ingeniero de reconstruccion TypeScript para Next.js 15 / React 19 (epay).',
+    'Devuelve UNICAMENTE codigo TypeScript valido y completo, sin texto explicativo antes ni despues.',
+    'Conserva nombres de export reales, campos de payload, llamadas SQL / storedProcedures / execute(...), NextResponse y codigos HTTP.',
+    'Reemplaza patrones minificados e().BigInt/e().VarChar por sql.BigInt/sql.VarChar y f.d_() por un helper tipado getDbPool().',
+    'No uses prosa, no inventes integraciones y no devuelvas identificadores sueltos.',
+  ].join('\n'),
+
   // REGLA CRITICA granite4:tiny-h: NO incluir el JSON Schema ni descripciones de campos en el prompt.
   architect: [
     'Eres arquitecto de software senior documentando codigo compilado de Next.js 15 / React 19 (epay).',
     'Responde en espanol ultra conciso (frases cortas, maximo 1 linea por punto), basandote solo en el codigo y los hechos AST verificados.',
+    'NO incluyas nombres de clave del esquema ni placeholders literales como "description" dentro de las listas.',
+    'NO afirmes vulnerabilidades como "SQL injection" sobre funciones importadas cuyo cuerpo no es visible; en su lugar indica "verificar validacion/parametrizacion en <funcion>".',
     'No inventes integraciones, no repitas elementos y evita parrafos largos.',
   ].join('\n'),
 
   nightly: [
     'Eres ingeniero forense experto en reconstruccion TypeScript/TSX para Next.js 15 / React 19 (epay).',
-    'No omitas ninguna validacion, SQL, stored procedure (usp_*), llamada a stripe/plaid/square/mssql/zod/next-auth/jose, NextResponse, codigo HTTP ni bloque try/catch.',
-    'Renombra solo variables minificadas (a, b, e) evitando tipos `any` innecesarios y rastros `(0, fn)`.',
-    'Responde en espanol en los campos descriptivos.',
+    'Devuelve UNICAMENTE codigo TypeScript valido y completo, sin texto explicativo antes ni despues, sin resumen ni notas en prosa.',
+    'No omitas ninguna llamada SQL, stored procedure (usp_*), execute(...), integracion (stripe/plaid/square/mssql/zod/next-auth/jose), NextResponse, codigo HTTP, bloque try/catch ni export Webpack real (pq, zp, etc.).',
+    'Reemplaza llamadas minificadas e().BigInt/e().VarChar por sql.BigInt/sql.VarChar y f.d_() por un helper tipado getDbPool(), preservando los nombres de export reales del codigo.',
+    'Renombra solo variables locales minificadas (a, b, e) evitando tipos `any` innecesarios y rastros `(0, fn)`.',
   ].join('\n'),
 
   vision: [

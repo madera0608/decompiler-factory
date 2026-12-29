@@ -6,7 +6,6 @@ import {
   ARCHITECT_DOCS_SCHEMA,
   FIXED_SYSTEM_PROMPTS,
   MODEL_PROFILES,
-  NIGHTLY_RECONSTRUCT_SCHEMA,
 } from '../../config/models.ts';
 import type {
   ArchitectDocsResult,
@@ -68,6 +67,7 @@ export interface ChunkPromptInput {
   astFacts: DeterministicAstFacts;
   ragContext?: RagContextSnippet[];
   isIndivisible?: boolean;
+  reconstructedTs?: string | null;
 }
 
 export interface EmbedBatchOutput {
@@ -89,12 +89,56 @@ export interface StructuredLlmOutput<T> {
   rawResponseTail?: string;
 }
 
+export interface RawCodeLlmOutput {
+  rawText: string;
+  reconstructedTs: string;
+  telemetry: LlmExecutionTelemetry;
+  rawResponseHead?: string;
+  rawResponseTail?: string;
+}
+
 export interface NightlyReconstructionOutput extends StructuredLlmOutput<NightlyReconstructionResult> {
+  reconstructedTs: string;
   attempts: LlmExecutionTelemetry[];
   retriedWithExtendedCtx: boolean;
 }
 
-function buildRawDiagnostics(rawText: string): RawResponseDiagnostics {
+const CODE_LINE_START_RE =
+  /^\s*(?:import\b|export\b|const\b|let\b|var\b|function\b|async\s+function\b|class\b|interface\b|type\b|declare\b|enum\b|\/\/|\/\*|['"]use\s+(?:client|server)['"])/;
+
+/**
+ * Limpia bloques markdown ```ts ... ``` y cualquier preambulo minimo antes de la primera linea de codigo.
+ */
+export function stripCodeFences(rawText: string): string {
+  const trimmed = rawText.trim();
+  if (!trimmed) return '';
+
+  const closedBlock = trimmed.match(
+    /```(?:typescript|ts|tsx|javascript|js)?[ \t]*\r?\n([\s\S]*?)```/i
+  );
+  if (closedBlock?.[1] !== undefined) {
+    return closedBlock[1].trim();
+  }
+
+  // Si se trunco sin cierre ```, quitar apertura markdown
+  const unclosedFence = trimmed.match(
+    /```(?:typescript|ts|tsx|javascript|js)?[ \t]*\r?\n([\s\S]*)$/i
+  );
+  const withoutOpenFence =
+    unclosedFence?.[1] !== undefined
+      ? unclosedFence[1].replace(/\r?\n?```[ \t]*$/, '')
+      : trimmed.replace(/^```(?:typescript|ts|tsx|javascript|js)?[ \t]*\r?\n?/i, '').replace(/\r?\n?```[ \t]*$/i, '');
+
+  const lines = withoutOpenFence.split(/\r?\n/);
+  const firstCodeIdx = lines.findIndex((line) => CODE_LINE_START_RE.test(line));
+  if (firstCodeIdx > 0 && firstCodeIdx <= 4) {
+    return lines.slice(firstCodeIdx).join('\n').trim();
+  }
+
+  return withoutOpenFence.trim();
+}
+
+export function buildRawDiagnostics(rawText: string): RawResponseDiagnostics {
   return {
     rawResponseHead: rawText.slice(0, 300),
     rawResponseTail: rawText.length > 500 ? rawText.slice(-500) : rawText,
@@ -375,7 +419,55 @@ export class OllamaClient {
   }
 
   /**
-   * Desofuscacion rapida y extractos en CPU/RAM (`qwen2.5-coder:1.5b`, `num_gpu: 0`).
+   * Reconstruccion rapida directa (`raw_code`, sin JSON) en CPU/RAM con `qwen2.5-coder:1.5b`.
+   * Reemplaza al paso JSON duplicado en `q.extract.fast` para generar `reconstructed_ts` real.
+   */
+  async reconstructFastTypeScript(input: ChunkPromptInput): Promise<RawCodeLlmOutput> {
+    const profile = MODEL_PROFILES.fastExtract;
+    const prompt = [
+      `Archivo: ${input.filePath} | Fragmento: ${input.chunkName} | Capa: ${input.layer}`,
+      'Hechos AST verificados (preservar todos):',
+      formatVerifiedAstContext(input.astFacts),
+      'Codigo JS compilado a reconstruir a TypeScript:',
+      input.code,
+    ].join('\n\n');
+
+    const estimatedPromptTokens = estimateTokens(
+      `${FIXED_SYSTEM_PROMPTS.fastReconstruct}\n${prompt}`
+    );
+    const maxPredict = profile.numPredict ?? 700;
+    const dynamicPredict = clamp(this.defaultNumCtx - estimatedPromptTokens - 64, 350, maxPredict);
+
+    const payload: Record<string, unknown> = {
+      model: this.models.fastExtract,
+      system: FIXED_SYSTEM_PROMPTS.fastReconstruct,
+      prompt,
+      stream: true,
+      keep_alive: profile.keepAlive,
+      options: {
+        num_gpu: 0,
+        num_thread: this.numThread,
+        num_ctx: this.defaultNumCtx,
+        num_predict: dynamicPredict,
+        temperature: 0,
+      },
+    };
+
+    return this.executeRawCodeGenerate({
+      payload,
+      stream: true,
+      modelName: this.models.fastExtract,
+      taskType: 'extract_fast',
+      numCtx: this.defaultNumCtx,
+      numPredict: dynamicPredict,
+      numGpu: 0,
+      isRetry: false,
+    });
+  }
+
+  /**
+   * Desofuscacion rapida JSON en CPU/RAM (`qwen2.5-coder:1.5b`, `num_gpu: 0`).
+   * Conservado por compatibilidad; en v2.0.3 `runWorker --mode=day` usa `reconstructFastTypeScript`.
    */
   async extractFastDeobfuscation(
     input: ChunkPromptInput
@@ -434,7 +526,34 @@ export class OllamaClient {
     if (rag) {
       sections.push('Contexto relacionado:', rag);
     }
-    sections.push('Codigo:', input.code);
+
+    const basePromptPrefix = `${FIXED_SYSTEM_PROMPTS.architect}\n${sections.join('\n\n')}`;
+    const reconstructedClean = input.reconstructedTs?.trim() ?? '';
+    if (reconstructedClean.length > 0) {
+      const bothTokens = estimateTokens(
+        `${basePromptPrefix}\nCodigo origen:\n${input.code}\nTypeScript reconstruido:\n${reconstructedClean}`
+      );
+      if (bothTokens <= this.defaultNumCtx - 564) {
+        sections.push('Codigo origen:', input.code);
+        sections.push('TypeScript reconstruido (apoyo; contrastar con hechos AST):', reconstructedClean);
+      } else {
+        const remainingChars = Math.max(
+          0,
+          Math.floor((this.defaultNumCtx - 564 - estimateTokens(basePromptPrefix)) * 3.5) - 64
+        );
+        if (remainingChars >= 200) {
+          sections.push(
+            'TypeScript reconstruido (apoyo; contrastar con hechos AST):',
+            reconstructedClean.slice(0, remainingChars)
+          );
+        } else {
+          sections.push('Codigo:', input.code);
+        }
+      }
+    } else {
+      sections.push('Codigo:', input.code);
+    }
+
     sections.push('Documenta este modulo en espanol de forma ultra concisa.');
     const prompt = sections.join('\n\n');
     const estimatedPromptTokens = estimateTokens(
@@ -499,13 +618,13 @@ export class OllamaClient {
       numCtx: number,
       maxPredict: number,
       isRetry: boolean
-    ): Promise<StructuredLlmOutput<NightlyReconstructionResult>> => {
+    ): Promise<RawCodeLlmOutput> => {
       const dynamicPredict = clamp(numCtx - estimatedPromptTokens - 64, 400, maxPredict);
+      // v2.0.3: Sin campo `format` (raw_code) para dedicar el 100% de eval_count a TypeScript.
       const payload: Record<string, unknown> = {
         model: this.models.nightly,
         system: FIXED_SYSTEM_PROMPTS.nightly,
         prompt,
-        format: NIGHTLY_RECONSTRUCT_SCHEMA,
         stream: true,
         keep_alive: profile.keepAlive,
         options: {
@@ -517,7 +636,7 @@ export class OllamaClient {
         },
       };
 
-      return this.executeStructuredGenerate<NightlyReconstructionResult>({
+      return this.executeRawCodeGenerate({
         payload,
         stream: true,
         modelName: this.models.nightly,
@@ -547,7 +666,17 @@ export class OllamaClient {
     }
 
     return {
-      ...output,
+      rawText: output.rawText,
+      reconstructedTs: output.reconstructedTs,
+      parsed: {
+        typescript: output.reconstructedTs,
+        summary: '',
+        preservedNotes: [],
+      },
+      parseError: null,
+      telemetry: output.telemetry,
+      ...(output.rawResponseHead !== undefined ? { rawResponseHead: output.rawResponseHead } : {}),
+      ...(output.rawResponseTail !== undefined ? { rawResponseTail: output.rawResponseTail } : {}),
       attempts,
       retriedWithExtendedCtx,
     };
@@ -595,6 +724,71 @@ export class OllamaClient {
       numGpu: 0,
       isRetry: false,
     });
+  }
+
+  private async executeRawCodeGenerate(params: {
+    payload: Record<string, unknown>;
+    stream: boolean;
+    modelName: string;
+    taskType: string;
+    numCtx: number;
+    numPredict: number | null;
+    numGpu: number | null;
+    isRetry: boolean;
+  }): Promise<RawCodeLlmOutput> {
+    const promptText = `${String(params.payload.system ?? '')}\n${String(params.payload.prompt ?? '')}`;
+    const estimatedPromptTokens = estimateTokens(promptText);
+    const reservedPredict = params.numPredict ?? 400;
+    const safePromptLimit = Math.max(256, params.numCtx - reservedPredict);
+    if (estimatedPromptTokens > safePromptLimit) {
+      console.warn(
+        `[Ollama] ADVERTENCIA: prompt estimado (~${estimatedPromptTokens} tokens) excede margen seguro (${safePromptLimit}) de num_ctx=${params.numCtx} para ${params.modelName}; Ollama puede truncar.`
+      );
+    }
+
+    const start = Date.now();
+    const raw = await this.transport({
+      url: `${this.baseUrl}/api/generate`,
+      payload: params.payload,
+      stream: params.stream,
+      timeoutMs: this.timeoutMs,
+    });
+    const elapsed = Date.now() - start;
+
+    const rawText = raw.response ?? '';
+    const reconstructedTs = stripCodeFences(rawText);
+    const doneReason = raw.done_reason ?? null;
+    const hasWarning = doneReason !== 'stop' || reconstructedTs.length === 0;
+    const diagnostics = hasWarning ? buildRawDiagnostics(rawText) : undefined;
+
+    const telemetry: LlmExecutionTelemetry = {
+      modelName: params.modelName,
+      endpoint: '/api/generate',
+      taskType: params.taskType,
+      isRetry: params.isRetry,
+      doneReason,
+      promptEvalCount: raw.prompt_eval_count ?? null,
+      promptEvalCachedCount: raw.prompt_eval_cached_count ?? null,
+      evalCount: raw.eval_count ?? null,
+      durationMs: nsToMs(raw.total_duration, elapsed),
+      numCtx: params.numCtx,
+      numPredict: params.numPredict,
+      numGpu: params.numGpu,
+      status: hasWarning ? 'VALIDATION_WARNING' : 'OK',
+      errorMessage: reconstructedTs.length === 0 ? 'Codigo TypeScript vacio devuelto por Ollama.' : null,
+    };
+
+    return {
+      rawText,
+      reconstructedTs,
+      telemetry,
+      ...(diagnostics
+        ? {
+            rawResponseHead: diagnostics.rawResponseHead,
+            rawResponseTail: diagnostics.rawResponseTail,
+          }
+        : {}),
+    };
   }
 
   private async executeStructuredGenerate<T>(params: {

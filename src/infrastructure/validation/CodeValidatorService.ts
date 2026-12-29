@@ -2,11 +2,39 @@
 // Validacion sintactica 100% con @babel/parser (prohibido `typescript` / ts.transpileModule).
 
 import * as babelParser from '@babel/parser';
+import _traverse from '@babel/traverse';
 import type {
   DeterministicAstFacts,
   LlmExecutionTelemetry,
   ValidationReportV2,
 } from '../../domain/types.ts';
+
+// Compatibilidad ESM/CJS para Babel en Node 24 + tsx
+const traverse =
+  (_traverse as unknown as { default?: typeof _traverse }).default ?? _traverse;
+
+const TRIVIAL_EXPRESSION_TYPES = new Set([
+  'Identifier',
+  'StringLiteral',
+  'NumericLiteral',
+  'BooleanLiteral',
+  'NullLiteral',
+  'BigIntLiteral',
+  'RegExpLiteral',
+]);
+
+const SUBSTANTIVE_NODE_TYPES = new Set([
+  'FunctionDeclaration',
+  'VariableDeclaration',
+  'ClassDeclaration',
+  'ExportNamedDeclaration',
+  'ExportDefaultDeclaration',
+  'ImportDeclaration',
+  'ArrowFunctionExpression',
+  'FunctionExpression',
+  'CallExpression',
+  'ReturnStatement',
+]);
 
 const CORE_PACKAGES = [
   'mssql',
@@ -56,6 +84,10 @@ export class CodeValidatorService {
     rawResponseTail?: string | undefined;
   }): ValidationReportV2 {
     const syntaxErrors = this.checkTypeScriptSyntax(params.reconstructedTs, params.isReact);
+    const lengthError = this.checkMinimumRelativeLength(params.rawAstCode, params.reconstructedTs);
+    if (lengthError) {
+      syntaxErrors.push(lengthError);
+    }
     const missingArtifacts = this.checkPreservedArtifacts(
       params.rawAstCode,
       params.reconstructedTs,
@@ -120,24 +152,74 @@ export class CodeValidatorService {
   }
 
   /**
-   * Validacion sintactica TS/TSX usando unicamente @babel/parser.
+   * Validacion sintactica y sustantiva TS/TSX usando unicamente @babel/parser + @babel/traverse.
+   * Rechaza programas vacios o triviales (ej. la palabra literal "typescript").
    */
   checkTypeScriptSyntax(code: string, isReact: boolean): string[] {
-    if (!code.trim()) {
+    const trimmed = code.trim();
+    if (!trimmed) {
       return ['Codigo TypeScript vacio'];
     }
+    let ast: ReturnType<typeof babelParser.parse>;
     try {
-      babelParser.parse(code, {
+      ast = babelParser.parse(code, {
         sourceType: 'module',
         plugins: isReact ? ['typescript', 'jsx'] : ['typescript'],
       });
-      return [];
     } catch (err: unknown) {
       const parseErr = err as { message?: string; loc?: { line?: number } };
       const line = parseErr.loc?.line ?? 0;
       const message = parseErr.message ?? 'Error de sintaxis TypeScript/TSX';
       return [`Linea ${line}: ${message}`];
     }
+
+    const body = ast.program.body;
+    const onlyTrivialStatements =
+      body.length === 0 ||
+      body.every(
+        (stmt) =>
+          stmt.type === 'ExpressionStatement' &&
+          TRIVIAL_EXPRESSION_TYPES.has(stmt.expression.type)
+      );
+
+    if (onlyTrivialStatements) {
+      return [
+        'Reconstruccion trivial o vacia: solo contiene identificador/literal sin logica real',
+      ];
+    }
+
+    let hasSubstantiveNode = false;
+    traverse(ast, {
+      enter(nodePath) {
+        if (SUBSTANTIVE_NODE_TYPES.has(nodePath.node.type)) {
+          hasSubstantiveNode = true;
+          nodePath.stop();
+        }
+      },
+    });
+
+    if (!hasSubstantiveNode) {
+      return [
+        'Reconstruccion trivial o vacia: sin declaraciones ni llamadas de codigo real',
+      ];
+    }
+
+    return [];
+  }
+
+  /**
+   * Detecta truncamiento o resumen indebido cuando el codigo reconstruido es demasiado corto.
+   */
+  checkMinimumRelativeLength(rawAstCode: string, reconstructedTs: string): string | null {
+    const rawLen = rawAstCode.trim().length;
+    const tsLen = reconstructedTs.trim().length;
+    if (rawLen > 200) {
+      const minExpected = Math.max(40, Math.floor(rawLen * 0.15));
+      if (tsLen < minExpected) {
+        return `Reconstruccion demasiado corta (${tsLen} chars vs origen ${rawLen} chars; minimo esperado ${minExpected})`;
+      }
+    }
+    return null;
   }
 
   /**

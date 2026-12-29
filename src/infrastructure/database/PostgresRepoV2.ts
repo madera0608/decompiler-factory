@@ -259,22 +259,37 @@ export class PostgresRepoV2 {
     );
   }
 
-  async saveNightlyReconstruction(
+  async saveFastReconstruction(
     id: string,
     reconstructedTs: string,
-    summaryMd: string,
     validationReport: ValidationReportV2,
     status: ModuleStatus
   ): Promise<void> {
     await this.pool.query(
       `UPDATE code_modules_v2
        SET reconstructed_ts = $1,
-           documentation_md = COALESCE(documentation_md, '') || $2,
-           validation_report = $3::jsonb,
-           status = $4,
+           validation_report = $2::jsonb,
+           status = $3,
            updated_at = NOW()
-       WHERE id = $5`,
-      [reconstructedTs, summaryMd, JSON.stringify(validationReport), status, id]
+       WHERE id = $4`,
+      [reconstructedTs, JSON.stringify(validationReport), status, id]
+    );
+  }
+
+  async saveNightlyReconstruction(
+    id: string,
+    reconstructedTs: string,
+    validationReport: ValidationReportV2,
+    status: ModuleStatus
+  ): Promise<void> {
+    await this.pool.query(
+      `UPDATE code_modules_v2
+       SET reconstructed_ts = $1,
+           validation_report = $2::jsonb,
+           status = $3,
+           updated_at = NOW()
+       WHERE id = $4`,
+      [reconstructedTs, JSON.stringify(validationReport), status, id]
     );
   }
 

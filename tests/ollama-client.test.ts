@@ -3,6 +3,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   OllamaClient,
+  stripCodeFences,
   type OllamaTransportRequest,
 } from '../src/infrastructure/ollama/OllamaClient.ts';
 import { ARCHITECT_DOCS_SCHEMA } from '../src/config/models.ts';
@@ -216,9 +217,48 @@ describe('OllamaClient payloads (Ollama 0.40.26)', () => {
       );
     }
 
+    // Reglas v2.0.3 reforzadas en system prompt fijo
+    assert.ok(systemText.includes('"description"'));
+    assert.ok(systemText.includes('SQL injection'));
+    assert.ok(systemText.includes('verificar validacion/parametrizacion'));
+
     // Hechos AST verificados si deben inyectarse
     assert.ok(promptText.includes('usp_ProcessPayment'));
     assert.ok(promptText.includes('/api/payments'));
+  });
+
+  it('v2.0.3: analyzeAndDocumentArchitect incluye reconstructedTs como apoyo cuando se provee', async () => {
+    const captured: OllamaTransportRequest[] = [];
+    const client = new OllamaClient({
+      transport: async (req) => {
+        captured.push(req);
+        return {
+          response: JSON.stringify({
+            purpose: 'Ejecuta consentimiento ACH.',
+            businessRules: ['Valida payload'],
+            inputs: ['POST'],
+            outputs: ['HTTP 200'],
+            dependencies: ['mssql'],
+            safeEditPoints: ['Validacion'],
+            risks: ['Verificar parametrizacion SQL'],
+          }),
+          done_reason: 'stop',
+        };
+      },
+    });
+
+    await client.analyzeAndDocumentArchitect({
+      filePath: 'route.js',
+      chunkName: 'route::entry_42410::x',
+      layer: 'backend_nextjs',
+      code: 'async function x(a) { return a.json(); }',
+      reconstructedTs: 'export async function handleConsent(req: Request) { return req.json(); }',
+      astFacts: sampleAstFacts(),
+    });
+
+    const promptText = String(captured[0]!.payload.prompt);
+    assert.ok(promptText.includes('TypeScript reconstruido'));
+    assert.ok(promptText.includes('handleConsent'));
   });
 
   it('qwen2.5-coder:1.5b fuerza num_gpu: 0, num_thread: 4, temperature: 0', async () => {
@@ -253,6 +293,86 @@ describe('OllamaClient payloads (Ollama 0.40.26)', () => {
     assert.equal(options.temperature, 0);
   });
 
+  it('v2.0.3: reconstructHeavyTypeScript usa raw_code sin format, con num_gpu:0, num_thread:4 y temperature:0', async () => {
+    const captured: OllamaTransportRequest[] = [];
+    const client = new OllamaClient({
+      transport: async (req) => {
+        captured.push(req);
+        return {
+          response:
+            'Aqui tienes el codigo:\n```ts\nexport async function pq(pool: unknown) {\n  return pool;\n}\n```',
+          done_reason: 'stop',
+          eval_count: 120,
+        };
+      },
+    });
+
+    const out = await client.reconstructHeavyTypeScript({
+      filePath: '.next/server/app/api/ach/consent/route.js',
+      chunkName: 'route::mod_29465',
+      layer: 'backend_nextjs',
+      code: 'c.d(b, { pq: () => g });',
+      astFacts: sampleAstFacts(),
+    });
+
+    const req = captured[0]!;
+    const options = req.payload.options as Record<string, unknown>;
+    assert.equal(req.payload.model, 'qwen2.5-coder:7b');
+    assert.equal('format' in req.payload, false);
+    assert.equal(options.num_gpu, 0);
+    assert.equal(options.num_thread, 4);
+    assert.equal(options.temperature, 0);
+    assert.equal(out.reconstructedTs, 'export async function pq(pool: unknown) {\n  return pool;\n}');
+    assert.equal(out.parsed?.summary, '');
+    assert.deepEqual(out.parsed?.preservedNotes, []);
+  });
+
+  it('v2.0.3: reconstructFastTypeScript (1.5b) usa raw_code sin format con num_gpu:0 y num_predict<=700', async () => {
+    const captured: OllamaTransportRequest[] = [];
+    const client = new OllamaClient({
+      transport: async (req) => {
+        captured.push(req);
+        return {
+          response: '```typescript\nexport async function handlePost(req: Request) { return req.json(); }\n```',
+          done_reason: 'stop',
+        };
+      },
+    });
+
+    const out = await client.reconstructFastTypeScript({
+      filePath: 'route.js',
+      chunkName: 'route::entry_42410::x',
+      layer: 'backend_nextjs',
+      code: 'async function x(a) { return a.json(); }',
+      astFacts: sampleAstFacts(),
+    });
+
+    const req = captured[0]!;
+    const options = req.payload.options as Record<string, unknown>;
+    assert.equal(req.payload.model, 'qwen2.5-coder:1.5b');
+    assert.equal('format' in req.payload, false);
+    assert.equal(options.num_gpu, 0);
+    assert.equal(options.num_thread, 4);
+    assert.equal(options.temperature, 0);
+    assert.ok(Number(options.num_predict) <= 700);
+    assert.ok(out.reconstructedTs.includes('export async function handlePost'));
+  });
+
+  it('v2.0.3: stripCodeFences limpia bloques markdown y preambulo minimo', () => {
+    assert.equal(
+      stripCodeFences('Codigo reconstruido:\n```ts\nexport const ok = true;\n```\n'),
+      'export const ok = true;'
+    );
+    assert.equal(
+      stripCodeFences('Resultado:\nexport function sum(a: number, b: number) { return a + b; }'),
+      'export function sum(a: number, b: number) { return a + b; }'
+    );
+    assert.equal(
+      stripCodeFences('```typescript\nexport async function partial() {\n  return 1;'),
+      'export async function partial() {\n  return 1;'
+    );
+  });
+
   it('qwen2.5-coder:7b reintenta UNA vez con contexto extendido si done_reason==="length" y es indivisible', async () => {
     const captured: OllamaTransportRequest[] = [];
     let call = 0;
@@ -265,16 +385,12 @@ describe('OllamaClient payloads (Ollama 0.40.26)', () => {
         call += 1;
         if (call === 1) {
           return {
-            response: '{"typescript":"export const a = 1;"',
+            response: 'export const amount: number =',
             done_reason: 'length',
           };
         }
         return {
-          response: JSON.stringify({
-            typescript: 'export const amount: number = 1;',
-            summary: 'Bloque reconstruido',
-            preservedNotes: ['OK'],
-          }),
+          response: '```ts\nexport const amount: number = 1;\n```',
           done_reason: 'stop',
         };
       },
@@ -300,6 +416,7 @@ describe('OllamaClient payloads (Ollama 0.40.26)', () => {
     assert.ok(Number(secondOpts.num_predict) <= 1200);
     assert.ok(Number(secondOpts.num_predict) >= 400);
     assert.equal(out.telemetry.doneReason, 'stop');
+    assert.equal(out.reconstructedTs, 'export const amount: number = 1;');
   });
 
   it('qwen2.5-coder:7b NO reintenta si el bloque NO es indivisible', async () => {

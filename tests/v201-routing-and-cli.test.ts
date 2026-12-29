@@ -4,11 +4,16 @@ import assert from 'node:assert/strict';
 import path from 'node:path';
 import { resolveTargetDir } from '../src/workers/ingest.ts';
 import {
+  evaluateAstOverride,
+  processNightlyMessage,
+  processTriageMessage,
   resolveDeterministicRoute,
   shouldSendToArchitectDocs,
 } from '../src/workers/runWorker.ts';
+import { loadEnv } from '../src/config/env.ts';
+import { RABBITMQ_TOPOLOGY } from '../src/config/models.ts';
 import { CodeValidatorService } from '../src/infrastructure/validation/CodeValidatorService.ts';
-import type { LlmExecutionTelemetry } from '../src/domain/types.ts';
+import type { CodeModuleRecordV2, LlmExecutionTelemetry } from '../src/domain/types.ts';
 
 function baseModule() {
   return {
@@ -172,5 +177,216 @@ describe('runWorker enrutamiento hibrido determinista v2.0.1', () => {
     assert.equal(report.isValid, false);
     assert.equal(report.rawResponseHead, '{"purpose":"inicio');
     assert.equal(report.rawResponseTail, 'cola truncada"');
+  });
+
+  it('v2.0.3: triage AST-first NO invoca qwen3:0.6b cuando aplica ast_override', async () => {
+    const mod: CodeModuleRecordV2 = {
+      id: 'mod-sql',
+      projectName: 'epay',
+      layer: 'backend_nextjs',
+      filePath: '.next/server/app/api/ach/consent/route.js',
+      chunkName: 'route::mod_29465',
+      parentChunkName: null,
+      partIndex: null,
+      partTotal: null,
+      contentSha256: 'abc',
+      rawAstCode: 'export async function pq() { return sql.request().execute("usp_ach_consent_log_create"); }',
+      astImports: ['mssql'],
+      astExports: ['pq'],
+      astRoutes: ['/api/ach/consent'],
+      astHttpMethods: [],
+      astReactMeta: {
+        isClientComponent: false,
+        isServerComponent: true,
+        hasJsx: false,
+        hooks: [],
+        components: [],
+      },
+      astSqlArtifacts: {
+        usesMssql: true,
+        storedProcedures: ['usp_ach_consent_log_create'],
+        verbs: ['EXEC'],
+        tables: [],
+      },
+      astLiterals: {
+        envVars: [],
+        queues: [],
+        urls: [],
+        npmPackages: ['mssql'],
+        httpStatuses: [],
+        headers: [],
+      },
+      astMetadata: {
+        hasAsync: true,
+        hasTryCatch: true,
+        isRuntimeBoilerplate: false,
+        headerContext: '',
+        tokenEstimate: 420,
+        isIndivisible: false,
+      },
+      triageResult: null,
+      fastExtraction: null,
+      documentationJson: null,
+      documentationMd: null,
+      reconstructedTs: null,
+      validationReport: null,
+      status: 'INDEXED',
+    };
+
+    assert.ok(evaluateAstOverride(mod) !== null);
+
+    let llmCalls = 0;
+    const published: Array<{ rk: string; payload: unknown }> = [];
+    let savedRoutingSource: string | undefined;
+
+    const result = await processTriageMessage(
+      { moduleId: mod.id, projectName: 'epay', enqueuedAt: new Date().toISOString() },
+      {
+        ollama: {
+          triageChunk: async () => {
+            llmCalls += 1;
+            throw new Error('No debe invocarse qwen3:0.6b');
+          },
+        },
+        repo: {
+          getModuleById: async () => mod,
+          updateStatus: async () => undefined,
+          recordLlmExecution: async () => undefined,
+          saveTriageResult: async (_id, triage) => {
+            savedRoutingSource = triage.routingSource;
+          },
+        },
+        queue: {
+          publish: async (rk, payload) => {
+            published.push({ rk, payload });
+          },
+        },
+        validator: new CodeValidatorService(),
+      }
+    );
+
+    assert.equal(llmCalls, 0);
+    assert.equal(result.usedLlm, false);
+    assert.equal(result.route, 'reconstruct_nightly');
+    assert.equal(savedRoutingSource, 'ast_override');
+    assert.equal(published[0]?.rk, RABBITMQ_TOPOLOGY.queues.reconstructNightly.routingKey);
+  });
+
+  it('v2.0.3: processNightlyMessage encadena a q.docs.architect sin escribir prosa en documentation_md', async () => {
+    const mod: CodeModuleRecordV2 = {
+      id: 'mod-29465',
+      projectName: 'epay',
+      layer: 'backend_nextjs',
+      filePath: '.next/server/app/api/ach/consent/route.js',
+      chunkName: 'route::mod_29465',
+      parentChunkName: null,
+      partIndex: null,
+      partTotal: null,
+      contentSha256: 'def',
+      rawAstCode: 'export async function pq() { return sql.request().execute("usp_ach_consent_log_create"); }',
+      astImports: ['mssql'],
+      astExports: ['pq'],
+      astRoutes: ['/api/ach/consent'],
+      astHttpMethods: [],
+      astReactMeta: {
+        isClientComponent: false,
+        isServerComponent: true,
+        hasJsx: false,
+        hooks: [],
+        components: [],
+      },
+      astSqlArtifacts: {
+        usesMssql: true,
+        storedProcedures: ['usp_ach_consent_log_create'],
+        verbs: ['EXEC'],
+        tables: [],
+      },
+      astLiterals: {
+        envVars: [],
+        queues: [],
+        urls: [],
+        npmPackages: ['mssql'],
+        httpStatuses: [],
+        headers: [],
+      },
+      astMetadata: {
+        hasAsync: true,
+        hasTryCatch: true,
+        isRuntimeBoilerplate: false,
+        headerContext: '',
+        tokenEstimate: 420,
+        isIndivisible: false,
+      },
+      triageResult: null,
+      fastExtraction: null,
+      documentationJson: null,
+      documentationMd: null,
+      reconstructedTs: null,
+      validationReport: null,
+      status: 'TRIAGED',
+    };
+
+    const published: Array<{ rk: string; payload: unknown }> = [];
+    let saveNightlyArgs: unknown[] = [];
+
+    const outcome = await processNightlyMessage(
+      { moduleId: mod.id, projectName: 'epay', enqueuedAt: new Date().toISOString() },
+      {
+        env: loadEnv({}),
+        writeFiles: false,
+        ollama: {
+          reconstructHeavyTypeScript: async () => ({
+            rawText: 'import sql from "mssql"; export async function pq() { return sql.request().execute("usp_ach_consent_log_create"); }',
+            reconstructedTs:
+              'import sql from "mssql"; export async function pq() { return sql.request().execute("usp_ach_consent_log_create"); }',
+            parsed: {
+              typescript:
+                'import sql from "mssql"; export async function pq() { return sql.request().execute("usp_ach_consent_log_create"); }',
+              summary: '',
+              preservedNotes: [],
+            },
+            parseError: null,
+            telemetry: {
+              modelName: 'qwen2.5-coder:7b',
+              endpoint: '/api/generate',
+              taskType: 'reconstruct_nightly',
+              isRetry: false,
+              doneReason: 'stop',
+              promptEvalCount: 400,
+              promptEvalCachedCount: 150,
+              evalCount: 60,
+              durationMs: 12000,
+              numCtx: 2048,
+              numPredict: 900,
+              numGpu: 0,
+              status: 'OK',
+              errorMessage: null,
+            },
+            attempts: [],
+            retriedWithExtendedCtx: false,
+          }),
+        },
+        repo: {
+          getModuleById: async () => mod,
+          findSimilarModules: async () => [],
+          recordLlmExecution: async () => undefined,
+          saveNightlyReconstruction: async (...args) => {
+            saveNightlyArgs = args;
+          },
+        },
+        queue: {
+          publish: async (rk, payload) => {
+            published.push({ rk, payload });
+          },
+        },
+        validator: new CodeValidatorService(),
+      }
+    );
+
+    assert.equal(outcome.valid, true);
+    assert.equal(outcome.enqueuedDocs, true);
+    assert.equal(saveNightlyArgs.length, 4); // (id, reconstructedTs, validationReport, status) - sin documentation_md
+    assert.equal(published.length, 1);
+    assert.equal(published[0]?.rk, RABBITMQ_TOPOLOGY.queues.docsArchitect.routingKey);
   });
 });

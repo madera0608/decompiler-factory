@@ -1,5 +1,5 @@
 // src/workers/runWorker.ts
-// Unico lanzador parametrizado v2.0.1: --mode=embed|triage|day|vision|nightly [--exit-when-empty]
+// Unico lanzador parametrizado v2.0.3: --mode=embed|triage|day|vision|nightly [--exit-when-empty]
 
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
@@ -22,7 +22,7 @@ import type {
   VisionOcrTaskMessage,
   WorkerMode,
 } from '../domain/types.ts';
-import { OllamaClient } from '../infrastructure/ollama/OllamaClient.ts';
+import { OllamaClient, buildRawDiagnostics } from '../infrastructure/ollama/OllamaClient.ts';
 import { PostgresRepoV2 } from '../infrastructure/database/PostgresRepoV2.ts';
 import { RabbitMQTopology, type QueueName } from '../infrastructure/queue/RabbitMQTopology.ts';
 import { CodeValidatorService } from '../infrastructure/validation/CodeValidatorService.ts';
@@ -77,9 +77,11 @@ export type DeterministicTriageDecision =
   | { skip: false; triageResult: TriageResult };
 
 /**
- * Enrutamiento hibrido determinista que protege contra decisiones ambiguas de `qwen3:0.6b`.
+ * Evalua primero las reglas deterministas del AST (v2.0.3 AST-first).
+ * Si retorna una decision, el worker NO llama a `qwen3:0.6b`.
+ * Si retorna `null`, el chunk es ambiguo y se consulta a `qwen3:0.6b`.
  */
-export function resolveDeterministicRoute(
+export function evaluateAstOverride(
   module: Pick<
     CodeModuleRecordV2,
     | 'rawAstCode'
@@ -88,9 +90,8 @@ export function resolveDeterministicRoute(
     | 'astSqlArtifacts'
     | 'astLiterals'
     | 'astMetadata'
-  >,
-  llmTriage?: TriageResult | null
-): DeterministicTriageDecision {
+  >
+): DeterministicTriageDecision | null {
   if (module.astMetadata.isRuntimeBoilerplate) {
     return {
       skip: true,
@@ -114,31 +115,52 @@ export function resolveDeterministicRoute(
   }
   if (hasMinifiedSignals) reasons.push('codigo minificado detectado');
 
-  if (reasons.length > 0) {
-    const isComplex =
-      module.astMetadata.tokenEstimate >= 350 ||
-      (hasSql && module.astMetadata.hasTryCatch) ||
-      module.astHttpMethods.length >= 2;
-    const route: TriageRoute = isComplex ? 'reconstruct_nightly' : 'extract_fast';
-    const domain = hasSql
-      ? 'database-sql'
-      : hasCriticalPackage
-        ? 'security-or-payments'
-        : hasHttpMethods
-          ? 'api-route'
-          : llmTriage?.domain || 'general';
+  if (reasons.length === 0) {
+    return null;
+  }
 
-    return {
-      skip: false,
-      triageResult: {
-        route,
-        complexity: isComplex ? 'high' : 'medium',
-        domain,
-        reason: `Override AST (${reasons.join('; ')})`,
-        needsReconstruction: true,
-        routingSource: 'ast_override',
-      },
-    };
+  const isComplex =
+    module.astMetadata.tokenEstimate >= 350 ||
+    (hasSql && module.astMetadata.hasTryCatch) ||
+    module.astHttpMethods.length >= 2;
+  const route: TriageRoute = isComplex ? 'reconstruct_nightly' : 'extract_fast';
+  const domain = hasSql
+    ? 'database-sql'
+    : hasCriticalPackage
+      ? 'security-or-payments'
+      : 'api-route';
+
+  return {
+    skip: false,
+    triageResult: {
+      route,
+      complexity: isComplex ? 'high' : 'medium',
+      domain,
+      reason: `Override AST (${reasons.join('; ')})`,
+      needsReconstruction: true,
+      routingSource: 'ast_override',
+    },
+  };
+}
+
+/**
+ * Enrutamiento hibrido determinista que protege contra decisiones ambiguas de `qwen3:0.6b`.
+ */
+export function resolveDeterministicRoute(
+  module: Pick<
+    CodeModuleRecordV2,
+    | 'rawAstCode'
+    | 'astRoutes'
+    | 'astHttpMethods'
+    | 'astSqlArtifacts'
+    | 'astLiterals'
+    | 'astMetadata'
+  >,
+  llmTriage?: TriageResult | null
+): DeterministicTriageDecision {
+  const override = evaluateAstOverride(module);
+  if (override !== null) {
+    return override;
   }
 
   if (llmTriage) {
@@ -167,6 +189,61 @@ export function resolveDeterministicRoute(
       needsReconstruction: false,
       routingSource: 'ast_override',
     },
+  };
+}
+
+function mergeValidationReports(
+  priorCodeReport: ValidationReportV2 | null,
+  docsReport: ValidationReportV2
+): ValidationReportV2 {
+  if (!priorCodeReport) {
+    return docsReport;
+  }
+  const dedupe = (items: string[]): string[] => [...new Set(items)];
+  const syntaxErrors = dedupe([...priorCodeReport.syntaxErrors, ...docsReport.syntaxErrors]);
+  const missingArtifacts = dedupe([
+    ...priorCodeReport.missingArtifacts,
+    ...docsReport.missingArtifacts,
+  ]);
+  const minifiedTraces = dedupe([
+    ...priorCodeReport.minifiedTraces,
+    ...docsReport.minifiedTraces,
+  ]);
+  const llmErrors = dedupe([...priorCodeReport.llmErrors, ...docsReport.llmErrors]);
+  const repeatedArrayPaths = dedupe([
+    ...priorCodeReport.repeatedArrayPaths,
+    ...docsReport.repeatedArrayPaths,
+  ]);
+  const warnings = dedupe([...priorCodeReport.warnings, ...docsReport.warnings]);
+  const rawResponseHead = docsReport.rawResponseHead ?? priorCodeReport.rawResponseHead;
+  const rawResponseTail = docsReport.rawResponseTail ?? priorCodeReport.rawResponseTail;
+
+  return {
+    isValid:
+      syntaxErrors.length === 0 &&
+      missingArtifacts.length === 0 &&
+      llmErrors.length === 0 &&
+      repeatedArrayPaths.length === 0,
+    syntaxErrors,
+    missingArtifacts,
+    minifiedTraces,
+    llmErrors,
+    repeatedArrayPaths,
+    warnings,
+    ...(rawResponseHead !== undefined ? { rawResponseHead } : {}),
+    ...(rawResponseTail !== undefined ? { rawResponseTail } : {}),
+  };
+}
+
+function createOkValidationReport(): ValidationReportV2 {
+  return {
+    isValid: true,
+    syntaxErrors: [],
+    missingArtifacts: [],
+    minifiedTraces: [],
+    llmErrors: [],
+    repeatedArrayPaths: [],
+    warnings: [],
   };
 }
 
@@ -488,6 +565,127 @@ async function runEmbedMode(
   }
 }
 
+async function publishTriageRoute(
+  queue: Pick<RabbitMQTopology, 'publish'>,
+  mod: CodeModuleRecordV2,
+  triageResult: TriageResult
+): Promise<void> {
+  const enqueuedAt = new Date().toISOString();
+  if (triageResult.route === 'extract_fast') {
+    const msg: ExtractFastTaskMessage = {
+      moduleId: mod.id,
+      projectName: mod.projectName,
+      triageReason: triageResult.reason,
+      attempt: 0,
+      enqueuedAt,
+    };
+    await queue.publish(RABBITMQ_TOPOLOGY.queues.extractFast.routingKey, msg);
+  } else if (triageResult.route === 'reconstruct_nightly') {
+    const msg: ReconstructNightlyTaskMessage = {
+      moduleId: mod.id,
+      projectName: mod.projectName,
+      triageReason: triageResult.reason,
+      attempt: 0,
+      enqueuedAt,
+    };
+    await queue.publish(RABBITMQ_TOPOLOGY.queues.reconstructNightly.routingKey, msg);
+  } else {
+    const msg: DocsArchitectTaskMessage = {
+      moduleId: mod.id,
+      projectName: mod.projectName,
+      triageReason: triageResult.reason,
+      attempt: 0,
+      enqueuedAt,
+    };
+    await queue.publish(RABBITMQ_TOPOLOGY.queues.docsArchitect.routingKey, msg);
+  }
+}
+
+/**
+ * Procesa un mensaje de triage aplicando AST-first (v2.0.3):
+ * solo invoca `qwen3:0.6b` cuando `evaluateAstOverride` retorna `null`.
+ */
+export async function processTriageMessage(
+  payload: TriageTaskMessage,
+  deps: {
+    ollama: Pick<OllamaClient, 'triageChunk'>;
+    repo: Pick<
+      PostgresRepoV2,
+      'getModuleById' | 'updateStatus' | 'recordLlmExecution' | 'saveTriageResult'
+    >;
+    queue: Pick<RabbitMQTopology, 'publish'>;
+    validator: CodeValidatorService;
+  }
+): Promise<{ usedLlm: boolean; skipped: boolean; route?: TriageRoute }> {
+  const mod = await deps.repo.getModuleById(payload.moduleId);
+  if (!mod || mod.status === 'SKIPPED_RUNTIME') {
+    return { usedLlm: false, skipped: true };
+  }
+
+  const override = evaluateAstOverride(mod);
+  if (override !== null) {
+    if (override.skip) {
+      await deps.repo.updateStatus(mod.id, 'SKIPPED_RUNTIME');
+      console.log(`[Worker:triage] ${mod.chunkName} -> SKIPPED_RUNTIME (ast_override sin LLM)`);
+      return { usedLlm: false, skipped: true };
+    }
+
+    const triageResult = override.triageResult;
+    await deps.repo.saveTriageResult(mod.id, triageResult, createOkValidationReport());
+    await publishTriageRoute(deps.queue, mod, triageResult);
+    console.log(
+      `[Worker:triage] ${mod.chunkName} -> ${triageResult.route} (ast_override sin LLM)`
+    );
+    return { usedLlm: false, skipped: false, route: triageResult.route };
+  }
+
+  const output = await deps.ollama.triageChunk({
+    filePath: mod.filePath,
+    chunkName: mod.chunkName,
+    layer: mod.layer,
+    code: mod.rawAstCode,
+    astFacts: mod,
+  });
+
+  const validation = deps.validator.validateStructuredResponse(
+    output.telemetry,
+    output.parsed,
+    {
+      rawResponseHead: output.rawResponseHead,
+      rawResponseTail: output.rawResponseTail,
+    }
+  );
+
+  await deps.repo.recordLlmExecution({
+    projectName: mod.projectName,
+    moduleId: mod.id,
+    queueName: RABBITMQ_TOPOLOGY.queues.triage.name,
+    telemetry: {
+      ...output.telemetry,
+      status: validation.isValid ? 'OK' : 'VALIDATION_WARNING',
+    },
+  });
+
+  const decision = resolveDeterministicRoute(
+    mod,
+    output.parsed && validation.isValid ? output.parsed : null
+  );
+  if (decision.skip) {
+    await deps.repo.updateStatus(mod.id, 'SKIPPED_RUNTIME');
+    console.log(`[Worker:triage] ${mod.chunkName} -> SKIPPED_RUNTIME`);
+    return { usedLlm: true, skipped: true };
+  }
+
+  const triageResult = decision.triageResult;
+  await deps.repo.saveTriageResult(mod.id, triageResult, validation);
+  await publishTriageRoute(deps.queue, mod, triageResult);
+
+  console.log(
+    `[Worker:triage] ${mod.chunkName} -> ${triageResult.route} (source=${triageResult.routingSource}, needsReconstruction=${triageResult.needsReconstruction}, ${output.telemetry.durationMs}ms)`
+  );
+  return { usedLlm: true, skipped: false, route: triageResult.route };
+}
+
 async function runTriageMode(
   ollama: OllamaClient,
   repo: PostgresRepoV2,
@@ -496,93 +694,12 @@ async function runTriageMode(
   trackInFlight: (delta: number) => void
 ): Promise<void> {
   const queueName = RABBITMQ_TOPOLOGY.queues.triage.name;
-  console.log(`[Worker:triage] Escuchando '${queueName}' (prefetch=1)...`);
+  console.log(`[Worker:triage] Escuchando '${queueName}' (AST-first, prefetch=1)...`);
 
   await queue.consumeSequential<TriageTaskMessage>(queueName, async (payload) => {
     trackInFlight(1);
     try {
-      const mod = await repo.getModuleById(payload.moduleId);
-      if (!mod || mod.status === 'SKIPPED_RUNTIME') return;
-
-      if (mod.astMetadata.isRuntimeBoilerplate) {
-        await repo.updateStatus(mod.id, 'SKIPPED_RUNTIME');
-        console.log(`[Worker:triage] ${mod.chunkName} -> SKIPPED_RUNTIME (override AST)`);
-        return;
-      }
-
-      const output = await ollama.triageChunk({
-        filePath: mod.filePath,
-        chunkName: mod.chunkName,
-        layer: mod.layer,
-        code: mod.rawAstCode,
-        astFacts: mod,
-      });
-
-      const validation = validator.validateStructuredResponse(
-        output.telemetry,
-        output.parsed,
-        {
-          rawResponseHead: output.rawResponseHead,
-          rawResponseTail: output.rawResponseTail,
-        }
-      );
-
-      await repo.recordLlmExecution({
-        projectName: mod.projectName,
-        moduleId: mod.id,
-        queueName,
-        telemetry: {
-          ...output.telemetry,
-          status: validation.isValid ? 'OK' : 'VALIDATION_WARNING',
-        },
-      });
-
-      const decision = resolveDeterministicRoute(
-        mod,
-        output.parsed && validation.isValid ? output.parsed : null
-      );
-      if (decision.skip) {
-        await repo.updateStatus(mod.id, 'SKIPPED_RUNTIME');
-        console.log(`[Worker:triage] ${mod.chunkName} -> SKIPPED_RUNTIME`);
-        return;
-      }
-
-      const triageResult = decision.triageResult;
-      await repo.saveTriageResult(mod.id, triageResult, validation);
-
-      const enqueuedAt = new Date().toISOString();
-      if (triageResult.route === 'extract_fast') {
-        const msg: ExtractFastTaskMessage = {
-          moduleId: mod.id,
-          projectName: mod.projectName,
-          triageReason: triageResult.reason,
-          attempt: 0,
-          enqueuedAt,
-        };
-        await queue.publish(RABBITMQ_TOPOLOGY.queues.extractFast.routingKey, msg);
-      } else if (triageResult.route === 'reconstruct_nightly') {
-        const msg: ReconstructNightlyTaskMessage = {
-          moduleId: mod.id,
-          projectName: mod.projectName,
-          triageReason: triageResult.reason,
-          attempt: 0,
-          enqueuedAt,
-        };
-        await queue.publish(RABBITMQ_TOPOLOGY.queues.reconstructNightly.routingKey, msg);
-      } else {
-        const msg: DocsArchitectTaskMessage = {
-          moduleId: mod.id,
-          projectName: mod.projectName,
-          triageReason: triageResult.reason,
-          attempt: 0,
-          enqueuedAt,
-        };
-        await queue.publish(RABBITMQ_TOPOLOGY.queues.docsArchitect.routingKey, msg);
-      }
-
-      console.log(
-        `[Worker:triage] ${mod.chunkName} -> ${triageResult.route} (source=${triageResult.routingSource}, needsReconstruction=${triageResult.needsReconstruction}, ${output.telemetry.durationMs}ms)`
-      );
+      await processTriageMessage(payload, { ollama, repo, queue, validator });
     } finally {
       await logRemainingQueueCount(queue, queueName);
       trackInFlight(-1);
@@ -601,7 +718,7 @@ async function runDayMode(
   const runSerial = createSerialMutex();
   const extractQueue = RABBITMQ_TOPOLOGY.queues.extractFast.name;
   const docsQueue = RABBITMQ_TOPOLOGY.queues.docsArchitect.name;
-  console.log(`[Worker:day] Escuchando serialmente '${extractQueue}' y '${docsQueue}'...`);
+  console.log(`[Worker:day] Escuchando serialmente '${extractQueue}' (raw_code) y '${docsQueue}'...`);
 
   await queue.consumeSequential<ExtractFastTaskMessage>(extractQueue, async (payload) => {
     trackInFlight(1);
@@ -610,7 +727,8 @@ async function runDayMode(
         const mod = await repo.getModuleById(payload.moduleId);
         if (!mod) return;
 
-        const output = await ollama.extractFastDeobfuscation({
+        // v2.0.3: qwen2.5-coder:1.5b reconstruye TS directo (`raw_code`) evitando duplicar resumen con granite4:tiny-h.
+        const output = await ollama.reconstructFastTypeScript({
           filePath: mod.filePath,
           chunkName: mod.chunkName,
           layer: mod.layer,
@@ -618,14 +736,34 @@ async function runDayMode(
           astFacts: mod,
         });
 
-        const validation = validator.validateStructuredResponse(
-          output.telemetry,
-          output.parsed,
-          {
-            rawResponseHead: output.rawResponseHead,
-            rawResponseTail: output.rawResponseTail,
-          }
-        );
+        const reconstructedTs = output.reconstructedTs;
+        const preValidation = validator.validateReconstruction({
+          rawAstCode: mod.rawAstCode,
+          reconstructedTs,
+          isReact: mod.layer === 'frontend_react' || mod.astReactMeta.hasJsx,
+          astFacts: mod,
+          telemetry: output.telemetry,
+        });
+        const diagnostics =
+          output.rawResponseHead !== undefined || output.rawResponseTail !== undefined
+            ? {
+                rawResponseHead: output.rawResponseHead,
+                rawResponseTail: output.rawResponseTail,
+              }
+            : !preValidation.isValid
+              ? buildRawDiagnostics(output.rawText)
+              : undefined;
+        const validation: ValidationReportV2 = diagnostics
+          ? {
+              ...preValidation,
+              ...(diagnostics.rawResponseHead !== undefined
+                ? { rawResponseHead: diagnostics.rawResponseHead }
+                : {}),
+              ...(diagnostics.rawResponseTail !== undefined
+                ? { rawResponseTail: diagnostics.rawResponseTail }
+                : {}),
+            }
+          : preValidation;
 
         await repo.recordLlmExecution({
           projectName: mod.projectName,
@@ -637,21 +775,18 @@ async function runDayMode(
           },
         });
 
-        const escalateToDocs = shouldSendToArchitectDocs(mod);
-        const safeExtraction = {
-          summary: output.parsed?.summary ?? '',
-          renamedSymbols: output.parsed?.renamedSymbols ?? [],
-          keyBehaviors: output.parsed?.keyBehaviors ?? [],
-          needsArchitectDocs: escalateToDocs,
-        };
-
-        await repo.saveFastExtraction(
+        await repo.saveFastReconstruction(
           mod.id,
-          safeExtraction,
+          reconstructedTs,
           validation,
           validation.isValid ? 'EXTRACT_FAST_DONE' : 'NEEDS_REVIEW'
         );
 
+        if (reconstructedTs.trim().length > 0 && validator.checkTypeScriptSyntax(reconstructedTs, mod.layer === 'frontend_react' || mod.astReactMeta.hasJsx).length === 0) {
+          await writeCandidateFiles(env, mod, reconstructedTs, null);
+        }
+
+        const escalateToDocs = shouldSendToArchitectDocs(mod);
         if (escalateToDocs) {
           const nextMsg: DocsArchitectTaskMessage = {
             moduleId: mod.id,
@@ -680,6 +815,11 @@ async function runDayMode(
         const mod = await repo.getModuleById(payload.moduleId);
         if (!mod) return;
 
+        const isReact = mod.layer === 'frontend_react' || mod.astReactMeta.hasJsx;
+        const hasSubstantiveReconstructedTs =
+          Boolean(mod.reconstructedTs?.trim()) &&
+          validator.checkTypeScriptSyntax(mod.reconstructedTs ?? '', isReact).length === 0;
+
         const ragContext = await repo.findSimilarModules(mod.id, mod.projectName, 2);
         const output = await ollama.analyzeAndDocumentArchitect({
           filePath: mod.filePath,
@@ -688,9 +828,10 @@ async function runDayMode(
           code: mod.rawAstCode,
           astFacts: mod,
           ragContext,
+          reconstructedTs: hasSubstantiveReconstructedTs ? mod.reconstructedTs : null,
         });
 
-        const validation = validator.validateStructuredResponse(
+        const docsValidation = validator.validateStructuredResponse(
           output.telemetry,
           output.parsed,
           {
@@ -698,6 +839,7 @@ async function runDayMode(
             rawResponseTail: output.rawResponseTail,
           }
         );
+        const mergedValidation = mergeValidationReports(mod.validationReport, docsValidation);
 
         await repo.recordLlmExecution({
           projectName: mod.projectName,
@@ -705,22 +847,22 @@ async function runDayMode(
           queueName: docsQueue,
           telemetry: {
             ...output.telemetry,
-            status: validation.isValid ? 'OK' : 'VALIDATION_WARNING',
+            status: docsValidation.isValid ? 'OK' : 'VALIDATION_WARNING',
           },
         });
 
-        const docsMd = formatArchitectMarkdown(mod.chunkName, output.parsed, validation);
+        const docsMd = formatArchitectMarkdown(mod.chunkName, output.parsed, mergedValidation);
         await repo.saveArchitectDocs(
           mod.id,
           output.parsed,
           docsMd,
-          validation,
-          validation.isValid ? 'DOCS_DONE' : 'NEEDS_REVIEW'
+          mergedValidation,
+          mergedValidation.isValid ? 'DOCS_DONE' : 'NEEDS_REVIEW'
         );
 
         await writeCandidateFiles(env, mod, null, docsMd);
         console.log(
-          `[Worker:day:architect] ${mod.chunkName} -> valid=${validation.isValid} (${output.telemetry.durationMs}ms)`
+          `[Worker:day:architect] ${mod.chunkName} -> valid=${mergedValidation.isValid} (${output.telemetry.durationMs}ms)`
         );
       });
     } finally {
@@ -799,6 +941,119 @@ async function runVisionMode(
   });
 }
 
+/**
+ * Procesa un mensaje de `q.reconstruct.nightly` (qwen2.5-coder:7b, `raw_code`).
+ * NO escribe prosa en `documentation_md`: si aplica `shouldSendToArchitectDocs`, encola a `q.docs.architect`.
+ */
+export async function processNightlyMessage(
+  payload: ReconstructNightlyTaskMessage,
+  deps: {
+    env: AppEnvConfig;
+    ollama: Pick<OllamaClient, 'reconstructHeavyTypeScript'>;
+    repo: Pick<
+      PostgresRepoV2,
+      'getModuleById' | 'findSimilarModules' | 'recordLlmExecution' | 'saveNightlyReconstruction'
+    >;
+    queue: Pick<RabbitMQTopology, 'publish'>;
+    validator: CodeValidatorService;
+    writeFiles?: boolean;
+  }
+): Promise<{ valid: boolean; enqueuedDocs: boolean }> {
+  const mod = await deps.repo.getModuleById(payload.moduleId);
+  if (!mod) {
+    return { valid: false, enqueuedDocs: false };
+  }
+
+  const ragContext = await deps.repo.findSimilarModules(mod.id, mod.projectName, 2);
+  const output = await deps.ollama.reconstructHeavyTypeScript({
+    filePath: mod.filePath,
+    chunkName: mod.chunkName,
+    layer: mod.layer,
+    code: mod.rawAstCode,
+    astFacts: mod,
+    ragContext,
+    isIndivisible: mod.astMetadata.isIndivisible,
+  });
+
+  const reconstructedTs = output.reconstructedTs;
+  const preValidation = deps.validator.validateReconstruction({
+    rawAstCode: mod.rawAstCode,
+    reconstructedTs,
+    isReact: mod.layer === 'frontend_react' || mod.astReactMeta.hasJsx,
+    astFacts: mod,
+    telemetry: output.telemetry,
+  });
+
+  const diagnostics =
+    output.rawResponseHead !== undefined || output.rawResponseTail !== undefined
+      ? {
+          rawResponseHead: output.rawResponseHead,
+          rawResponseTail: output.rawResponseTail,
+        }
+      : !preValidation.isValid
+        ? buildRawDiagnostics(output.rawText)
+        : undefined;
+
+  const validation: ValidationReportV2 = diagnostics
+    ? {
+        ...preValidation,
+        ...(diagnostics.rawResponseHead !== undefined
+          ? { rawResponseHead: diagnostics.rawResponseHead }
+          : {}),
+        ...(diagnostics.rawResponseTail !== undefined
+          ? { rawResponseTail: diagnostics.rawResponseTail }
+          : {}),
+      }
+    : preValidation;
+
+  for (const attempt of output.attempts) {
+    await deps.repo.recordLlmExecution({
+      projectName: mod.projectName,
+      moduleId: mod.id,
+      queueName: RABBITMQ_TOPOLOGY.queues.reconstructNightly.name,
+      telemetry: {
+        ...attempt,
+        status:
+          attempt === output.telemetry && !validation.isValid
+            ? 'VALIDATION_WARNING'
+            : attempt.status,
+      },
+    });
+  }
+
+  // v2.0.3: qwen2.5-coder:7b solo persiste reconstructed_ts y validation_report (nunca prosa en documentation_md).
+  await deps.repo.saveNightlyReconstruction(
+    mod.id,
+    reconstructedTs,
+    validation,
+    validation.isValid ? 'COMPLETED' : 'NEEDS_REVIEW'
+  );
+
+  if (deps.writeFiles !== false && reconstructedTs.trim().length > 0 && deps.validator.checkTypeScriptSyntax(reconstructedTs, mod.layer === 'frontend_react' || mod.astReactMeta.hasJsx).length === 0) {
+    await writeCandidateFiles(deps.env, mod, reconstructedTs, null);
+  }
+
+  let enqueuedDocs = false;
+  if (shouldSendToArchitectDocs(mod) && !mod.documentationMd?.trim()) {
+    const docsMsg: DocsArchitectTaskMessage = {
+      moduleId: mod.id,
+      projectName: mod.projectName,
+      triageReason: validation.isValid
+        ? 'Documentacion posterior a reconstruccion nightly'
+        : 'Documentacion con respaldo AST tras validacion nightly fallida',
+      attempt: 0,
+      enqueuedAt: new Date().toISOString(),
+    };
+    await deps.queue.publish(RABBITMQ_TOPOLOGY.queues.docsArchitect.routingKey, docsMsg);
+    enqueuedDocs = true;
+  }
+
+  console.log(
+    `[Worker:nightly] ${mod.chunkName} -> valid=${validation.isValid} retryCtx=${output.retriedWithExtendedCtx} enqueuedDocs=${enqueuedDocs} (${output.telemetry.durationMs}ms)`
+  );
+  return { valid: validation.isValid, enqueuedDocs };
+}
+
 async function runNightlyMode(
   env: AppEnvConfig,
   ollama: OllamaClient,
@@ -808,71 +1063,12 @@ async function runNightlyMode(
   trackInFlight: (delta: number) => void
 ): Promise<void> {
   const queueName = RABBITMQ_TOPOLOGY.queues.reconstructNightly.name;
-  console.log(`[Worker:nightly] Escuchando '${queueName}' (qwen2.5-coder:7b)...`);
+  console.log(`[Worker:nightly] Escuchando '${queueName}' (qwen2.5-coder:7b raw_code)...`);
 
   await queue.consumeSequential<ReconstructNightlyTaskMessage>(queueName, async (payload) => {
     trackInFlight(1);
     try {
-      const mod = await repo.getModuleById(payload.moduleId);
-      if (!mod) return;
-
-      const ragContext = await repo.findSimilarModules(mod.id, mod.projectName, 2);
-      const output = await ollama.reconstructHeavyTypeScript({
-        filePath: mod.filePath,
-        chunkName: mod.chunkName,
-        layer: mod.layer,
-        code: mod.rawAstCode,
-        astFacts: mod,
-        ragContext,
-        isIndivisible: mod.astMetadata.isIndivisible,
-      });
-
-      const reconstructedTs = output.parsed?.typescript ?? '';
-      const validation = validator.validateReconstruction({
-        rawAstCode: mod.rawAstCode,
-        reconstructedTs,
-        isReact: mod.layer === 'frontend_react' || mod.astReactMeta.hasJsx,
-        astFacts: mod,
-        telemetry: output.telemetry,
-        parsedJson: output.parsed,
-        rawResponseHead: output.rawResponseHead,
-        rawResponseTail: output.rawResponseTail,
-      });
-
-      for (const attempt of output.attempts) {
-        await repo.recordLlmExecution({
-          projectName: mod.projectName,
-          moduleId: mod.id,
-          queueName,
-          telemetry: {
-            ...attempt,
-            status:
-              attempt === output.telemetry && !validation.isValid
-                ? 'VALIDATION_WARNING'
-                : attempt.status,
-          },
-        });
-      }
-
-      const reportMd = formatReconstructionReport(
-        mod.chunkName,
-        output.parsed?.summary ?? '',
-        output.parsed?.preservedNotes ?? [],
-        validation
-      );
-
-      await repo.saveNightlyReconstruction(
-        mod.id,
-        reconstructedTs,
-        reportMd,
-        validation,
-        validation.isValid ? 'COMPLETED' : 'NEEDS_REVIEW'
-      );
-
-      await writeCandidateFiles(env, mod, reconstructedTs, reportMd);
-      console.log(
-        `[Worker:nightly] ${mod.chunkName} -> valid=${validation.isValid} retryCtx=${output.retriedWithExtendedCtx} (${output.telemetry.durationMs}ms)`
-      );
+      await processNightlyMessage(payload, { env, ollama, repo, queue, validator });
     } finally {
       await logRemainingQueueCount(queue, queueName);
       trackInFlight(-1);

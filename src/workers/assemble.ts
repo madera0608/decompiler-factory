@@ -8,6 +8,7 @@ import { loadEnv } from '../config/env.ts';
 import type { AppLayer } from '../domain/types.ts';
 import { PostgresRepoV2, type AssemblyPartRow } from '../infrastructure/database/PostgresRepoV2.ts';
 import { CodeValidatorService } from '../infrastructure/validation/CodeValidatorService.ts';
+import { stripCodeFences } from '../infrastructure/ollama/OllamaClient.ts';
 
 function parseFlagValue(args: string[], prefix: string): string | undefined {
   const match = args.find((a) => a.startsWith(prefix));
@@ -31,6 +32,7 @@ export interface AssembledUnit {
   sourceKind: 'reconstructed' | 'mixed' | 'raw_ast';
   syntaxErrors: string[];
   code: string;
+  documentationMd: string | null;
 }
 
 export function assembleRowsDeterministically(
@@ -57,16 +59,33 @@ export function assembleRowsDeterministically(
     const unitName = sample.parentChunkName ?? sample.chunkName;
     const partsExpected = sample.partTotal;
     const isComplete = partsExpected === null ? true : sorted.length >= partsExpected;
+    const isReact = sample.layer === 'frontend_react';
 
     let reconstructedCount = 0;
     const bodyPieces: string[] = [];
+    const docPieces: string[] = [];
 
     for (const part of sorted) {
-      const candidate =
-        part.reconstructedTs && part.reconstructedTs.trim().length > 0
-          ? ((reconstructedCount += 1), part.reconstructedTs)
-          : part.rawAstCode;
-      bodyPieces.push(stripGeneratedHeaders(candidate));
+      const cleanedReconstructed = part.reconstructedTs
+        ? stripGeneratedHeaders(stripCodeFences(part.reconstructedTs))
+        : '';
+      const isReconstructedValid =
+        cleanedReconstructed.length > 0 &&
+        validator.checkTypeScriptSyntax(cleanedReconstructed, isReact).length === 0;
+
+      if (isReconstructedValid) {
+        reconstructedCount += 1;
+        bodyPieces.push(cleanedReconstructed);
+      } else {
+        const fallbackNote = part.reconstructedTs?.trim()
+          ? `// Fallback a raw_ast_code: reconstructed_ts invalido o trivial (${part.chunkName})\n`
+          : '';
+        bodyPieces.push(`${fallbackNote}${stripGeneratedHeaders(part.rawAstCode)}`);
+      }
+
+      if (part.documentationMd && part.documentationMd.trim().length > 0) {
+        docPieces.push(part.documentationMd.trim());
+      }
     }
 
     const sourceKind: AssembledUnit['sourceKind'] =
@@ -77,10 +96,7 @@ export function assembleRowsDeterministically(
           : 'raw_ast';
 
     const code = bodyPieces.join('\n\n');
-    const syntaxErrors = validator.checkTypeScriptSyntax(
-      code,
-      sample.layer === 'frontend_react'
-    );
+    const syntaxErrors = validator.checkTypeScriptSyntax(code, isReact);
 
     units.push({
       layer: sample.layer,
@@ -92,6 +108,7 @@ export function assembleRowsDeterministically(
       sourceKind,
       syntaxErrors,
       code,
+      documentationMd: docPieces.length > 0 ? docPieces.join('\n\n---\n\n') : null,
     });
   }
 
@@ -127,7 +144,7 @@ async function main(): Promise<void> {
       await fs.mkdir(targetDir, { recursive: true });
       const ext = unit.layer === 'frontend_react' ? '.tsx' : '.ts';
       const header = [
-        `// Ensamblado determinista v2.0.0 | proyecto=${projectName} | origen=${unit.filePath}`,
+        `// Ensamblado determinista v2.0.3 | proyecto=${projectName} | origen=${unit.filePath}`,
         `// Unidad=${unit.unitName} | partes=${unit.partsReceived}/${unit.partsExpected ?? unit.partsReceived} | fuente=${unit.sourceKind}`,
         unit.syntaxErrors.length > 0
           ? `// ADVERTENCIA sintaxis Babel: ${unit.syntaxErrors.join(' | ')}`
@@ -136,6 +153,9 @@ async function main(): Promise<void> {
       ].join('\n');
 
       await fs.writeFile(path.join(targetDir, `${safeUnit}${ext}`), `${header}${unit.code}\n`, 'utf-8');
+      if (unit.documentationMd) {
+        await fs.writeFile(path.join(targetDir, `${safeUnit}.md`), `${unit.documentationMd}\n`, 'utf-8');
+      }
     }
 
     const manifest = {
@@ -145,7 +165,7 @@ async function main(): Promise<void> {
       validUnits: validCount,
       invalidUnits: invalidCount,
       incompleteUnits: incompleteCount,
-      units: units.map(({ code: _code, ...meta }) => meta),
+      units: units.map(({ code: _code, documentationMd: _doc, ...meta }) => meta),
     };
     await fs.writeFile(
       path.join(baseOut, 'assembly_manifest.json'),
