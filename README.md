@@ -1,4 +1,4 @@
-# decompiler-factory v2.0.1
+# decompiler-factory v2.0.2
 
 Pipeline local de ingeniería inversa AST + RAG + Ollama `0.40.26` multi-modelo para la aplicación **epay** (Next.js `^15.5.12` + React `^19.1.0` compilado en modo standalone, **sin source maps `.map`**).
 
@@ -129,4 +129,5 @@ Todas las colas son durables, consumen con `prefetch(1)` y aplican hasta `QUEUE_
 - [docs/versions/v1.1.0.md](docs/versions/v1.1.0.md) — Histórico inmutable v1.1.0 (estabilización previa a v2)
 - [docs/versions/v2.0.0.md](docs/versions/v2.0.0.md) — Histórico inmutable v2.0.0 (migración base)
 - [docs/versions/v2.0.1.md](docs/versions/v2.0.1.md) — Histórico inmutable v2.0.1 (desempaquetador Webpack server, enrutamiento híbrido AST y operación CLI)
+- [docs/versions/v2.0.2.md](docs/versions/v2.0.2.md) — Histórico inmutable v2.0.2 (filtro runtime Nivel 2, propagación HTTP al handler y `headerContext` por chunk)
 - [docs/sync/LATEST_HANDOFF.md](docs/sync/LATEST_HANDOFF.md) — Reporte mutable de sincronización Gemini ↔ Antigravity

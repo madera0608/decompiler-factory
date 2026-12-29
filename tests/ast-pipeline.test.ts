@@ -340,4 +340,157 @@ describe('AstParserService + AstMetadataExtractor', () => {
     assert.ok(chunks.some((ch) => ch.chunkName.startsWith('route::entry_55::postHandler')));
     assert.ok(chunks.every((ch) => ch.rawAstCode.length <= 2000));
   });
+
+  it('v2.0.2: colapsa sub-funciones runtime D/d/g/k, propaga POST a ::x sin header heredado y protege mod_29465', async () => {
+    const runtimePadding = Array.from(
+      { length: 18 },
+      (_, i) => `y.traceStep("next_route_internal_step_${i}", { minimalMode: true });`
+    ).join('\n');
+
+    const consentRoute = `
+      (() => {
+        var a = {};
+        a.id = 6217;
+        a.ids = [6217];
+        a.modules = {
+          261: a => { "use strict"; a.exports = require("next/dist/shared/lib/router/utils/app-paths"); },
+          86439: a => { "use strict"; a.exports = require("next/dist/server/app-render/no-fallback-error.external"); },
+          22161: a => { "use strict"; a.exports = require("mssql"); },
+          41222: a => { "use strict"; a.exports = require("zod"); },
+          29465: (a, b, c) => {
+            "use strict";
+            c.d(b, { pq: () => g, zp: () => h });
+            const sql = c(22161);
+            const z = c(41222);
+            async function g(data) {
+              z.object({}).parse(data);
+              return sql.request().execute("usp_ach_consent_log_create");
+            }
+            async function h(data) {
+              return sql.request().execute("usp_ach_debit_info_tmp_create");
+            }
+          },
+          42410: (a, b, c) => {
+            "use strict";
+            c.d(b, { POST: () => x });
+            const appPaths = c(261);
+            const noFallback = c(86439);
+            const patchFetch = () => appPaths && noFallback;
+            async function x(req) {
+              const payload = await req.json();
+              const nu_doc = payload.nu_doc;
+              const consent_text = payload.consent_text;
+              if (!nu_doc || !consent_text) {
+                return { status: 400, error: "invalid_consent" };
+              }
+              return { status: 200, ok: true, nu_doc, consent_text };
+            }
+            async function D(y, req, w, G, f, h) {
+              patchFetch();
+              await y.prepare(req, { multiZoneDraftMode: false });
+              ${runtimePadding}
+              async function d(P, M, K) {
+                const res = await y.handle(P, M);
+                K.setAttributes({ "http.status_code": res.status, "next.rsc": false });
+                return K.getRootSpanAttributes();
+              }
+              async function g(cacheKey) {
+                async function k(previousCacheEntry) {
+                  const isMinimal = h.getRequestMeta(req, "minimalMode");
+                  return { previousCacheEntry, isMinimal, header: "x-nextjs-cache: REVALIDATED" };
+                }
+                return y.handleResponse({
+                  req,
+                  nextConfig: w,
+                  cacheKey: G || cacheKey,
+                  routeKind: f.RouteKind.APP_ROUTE,
+                  isFallback: false,
+                  render: k
+                });
+              }
+              return withPropagatedContext(req, () => BaseServerSpan.handleRequest(d, g));
+            }
+            module.exports = { D };
+          },
+          96487: () => {}
+        };
+        var r = require("../../../../webpack-runtime.js");
+        module.exports = r.X(0, [5873, 1223], () => r(r.s = 42410));
+      })();
+    `;
+
+    const chunks = await astService.parseCode(
+      consentRoute,
+      '.next/server/app/api/ach/consent/route.js',
+      'auto'
+    );
+
+    // 1. D colapsa en SKIPPED_RUNTIME sin fugas ::D::d, ::D::g ni ::D::g::k como AST_EXTRACTED
+    const leaked = chunks.filter(
+      (c) => /::D::/.test(c.chunkName) && c.status === 'AST_EXTRACTED'
+    );
+    assert.equal(leaked.length, 0, `No debe fugarse ninguna sub-funcion runtime de D: ${leaked.map((c) => c.chunkName).join(', ')}`);
+    const chunkD = chunks.find((c) => c.chunkName === 'route::entry_42410::D');
+    assert.ok(chunkD, 'Debe emitirse D colapsado');
+    assert.equal(chunkD.status, 'SKIPPED_RUNTIME');
+    assert.equal(chunkD.astMetadata.isRuntimeBoilerplate, true);
+
+    // 2. Handler x sale AST_EXTRACTED con POST propagado y headerContext vacio (sin 261 ni 86439)
+    const chunkX = chunks.find((c) => c.chunkName === 'route::entry_42410::x');
+    assert.ok(chunkX, 'Debe emitirse el handler real route::entry_42410::x');
+    assert.equal(chunkX.status, 'AST_EXTRACTED');
+    assert.ok(chunkX.astHttpMethods.includes('POST'));
+    assert.ok(chunkX.propagatedHttpMethods?.includes('POST'));
+    assert.equal(chunkX.astMetadata.headerContext, '');
+    assert.equal(chunkX.rawAstCode.includes('261'), false);
+    assert.equal(chunkX.rawAstCode.includes('86439'), false);
+
+    // 3. mod_29465 sigue saliendo AST_EXTRACTED con usesMssql=true y los 2 stored procedures
+    const mod29465 = chunks.find((c) => c.chunkName === 'route::mod_29465');
+    assert.ok(mod29465, 'Debe emitirse route::mod_29465');
+    assert.equal(mod29465.status, 'AST_EXTRACTED');
+    assert.equal(mod29465.astSqlArtifacts.usesMssql, true);
+    assert.ok(mod29465.astSqlArtifacts.storedProcedures.includes('usp_ach_consent_log_create'));
+    assert.ok(mod29465.astSqlArtifacts.storedProcedures.includes('usp_ach_debit_info_tmp_create'));
+    assert.ok(mod29465.astMetadata.headerContext.includes('22161 => "mssql"'));
+    assert.ok(mod29465.astMetadata.headerContext.includes('41222 => "zod"'));
+  });
+
+  it('v2.0.2 salvaguarda: padre runtime con sub-funcion de negocio conserva esa sub-funcion como AST_EXTRACTED', async () => {
+    const padding = Array.from(
+      { length: 22 },
+      (_, i) => `tracer.recordSpan("next_runtime_internal_${i}", { minimalMode: true });`
+    ).join('\n');
+
+    const mixedRuntimeParent = `
+      function mixedHandler(y, req, f, h) {
+        ${padding}
+        function runtimeOnlyChild(cacheKey) {
+          const isMinimal = h.getRequestMeta(req, "minimalMode");
+          return y.handleResponse({ cacheKey, isMinimal, routeKind: f.RouteKind.APP_ROUTE });
+        }
+        async function businessChild(input) {
+          const body = await input.json();
+          return db.request().execute("usp_safe_business");
+        }
+        return withPropagatedContext(req, () => [runtimeOnlyChild, businessChild]);
+      }
+    `;
+
+    const chunks = await astService.parseCode(
+      mixedRuntimeParent,
+      '.next/server/app/api/mixed/route.js',
+      'backend_nextjs'
+    );
+
+    const biz = chunks.find((c) => c.chunkName === 'route::mixedHandler::businessChild');
+    assert.ok(biz, 'Debe extraerse la sub-funcion de negocio');
+    assert.equal(biz.status, 'AST_EXTRACTED');
+    assert.equal(biz.astMetadata.isRuntimeBoilerplate, false);
+    assert.ok(biz.astSqlArtifacts.storedProcedures.includes('usp_safe_business'));
+
+    const rtChild = chunks.find((c) => c.chunkName === 'route::mixedHandler::runtimeOnlyChild');
+    assert.ok(rtChild, 'Debe marcarse el hijo runtime sin negocio como SKIPPED_RUNTIME');
+    assert.equal(rtChild.status, 'SKIPPED_RUNTIME');
+  });
 });

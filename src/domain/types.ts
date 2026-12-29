@@ -81,6 +81,7 @@ export interface ParsedChunkV2 extends DeterministicAstFacts {
   partTotal: number | null;
   contentSha256: string;
   rawAstCode: string;
+  propagatedHttpMethods?: string[];
   status: 'AST_EXTRACTED' | 'SKIPPED_RUNTIME';
 }
 

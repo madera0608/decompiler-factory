@@ -10,6 +10,9 @@ import _generate from '@babel/generator';
 import type { AppLayer, ParsedChunkV2 } from '../../domain/types.ts';
 import {
   AstMetadataExtractor,
+  hasRuntimeBoilerplateMarkers,
+  isBusinessCode,
+  isNextRuntimeBoilerplate,
   type ParsedAst,
   type WebpackChunkMetadata,
 } from './AstMetadataExtractor.ts';
@@ -22,6 +25,13 @@ const generate =
 
 type BabelNode = Parameters<typeof generate>[0];
 
+const HTTP_METHODS = new Set(['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'HEAD', 'OPTIONS']);
+
+interface WebpackChunkHeaderContext {
+  requireParamName: string | null;
+  moduleRequireMap: Map<string, string>;
+}
+
 interface RawChunkCandidate {
   chunkName: string;
   parentChunkName: string | null;
@@ -31,8 +41,19 @@ interface RawChunkCandidate {
   headerContext: string;
   isIndivisible: boolean;
   extraRequires?: string[];
+  propagatedHttpMethods?: string[];
   forceRuntimeBoilerplate?: boolean;
   webpackMeta?: WebpackChunkMetadata;
+  webpackHeaderLookup?: WebpackChunkHeaderContext;
+}
+
+interface ChunkContextConfig {
+  filePath: string;
+  extraRequires?: string[];
+  webpackMeta?: WebpackChunkMetadata;
+  httpMethodBindings?: Map<string, string[]>;
+  webpackHeaderLookup?: WebpackChunkHeaderContext;
+  inheritedRuntimeContext?: boolean;
 }
 
 interface ExtractedWebpackBundle {
@@ -48,6 +69,7 @@ interface ExtractedWebpackBundle {
     fnNode: BabelNode;
     bodyNodes: BabelNode[];
     bodyCode: string;
+    httpMethodBindings: Map<string, string[]>;
   }>;
 }
 
@@ -67,6 +89,112 @@ function getLiteralModuleId(node: { type: string; value?: unknown; name?: string
     return node.name;
   }
   return null;
+}
+
+function getPropertyKeyName(node: { type: string; name?: string; value?: unknown }): string | null {
+  if (node.type === 'Identifier' && typeof node.name === 'string') {
+    return node.name;
+  }
+  if (node.type === 'StringLiteral' && typeof node.value === 'string') {
+    return node.value;
+  }
+  return null;
+}
+
+function extractReturnedIdentifier(valueNode: unknown): string | null {
+  if (!valueNode || typeof valueNode !== 'object') return null;
+  const node = valueNode as {
+    type?: string;
+    name?: string;
+    body?: {
+      type?: string;
+      name?: string;
+      body?: Array<{ type?: string; argument?: { type?: string; name?: string } }>;
+    };
+  };
+
+  if (node.type === 'Identifier' && typeof node.name === 'string') {
+    return node.name;
+  }
+  if (node.type === 'ArrowFunctionExpression' && node.body) {
+    if (node.body.type === 'Identifier' && typeof node.body.name === 'string') {
+      return node.body.name;
+    }
+    if (node.body.type === 'BlockStatement' && Array.isArray(node.body.body) && node.body.body.length === 1) {
+      const only = node.body.body[0];
+      if (only?.type === 'ReturnStatement' && only.argument?.type === 'Identifier' && only.argument.name) {
+        return only.argument.name;
+      }
+    }
+  }
+  if (node.type === 'FunctionExpression' && node.body?.type === 'BlockStatement' && Array.isArray(node.body.body)) {
+    const only = node.body.body[0];
+    if (node.body.body.length === 1 && only?.type === 'ReturnStatement' && only.argument?.type === 'Identifier' && only.argument.name) {
+      return only.argument.name;
+    }
+  }
+  return null;
+}
+
+function extractHttpMethodBindings(moduleCode: string): Map<string, string[]> {
+  const bindings = new Map<string, Set<string>>();
+  let ast: ParsedAst;
+  try {
+    ast = parser.parse(moduleCode, {
+      sourceType: 'unambiguous',
+      plugins: ['jsx', 'typescript', 'decorators-legacy'],
+    });
+  } catch {
+    return new Map();
+  }
+
+  traverse(ast, {
+    CallExpression(nodePath) {
+      const callee = nodePath.node.callee;
+      const secondArg = nodePath.node.arguments[1];
+      if (
+        callee.type !== 'MemberExpression' ||
+        callee.property.type !== 'Identifier' ||
+        callee.property.name !== 'd' ||
+        secondArg?.type !== 'ObjectExpression'
+      ) {
+        return;
+      }
+
+      for (const prop of secondArg.properties) {
+        if (prop.type !== 'ObjectProperty') continue;
+        const keyName = getPropertyKeyName(prop.key as { type: string; name?: string; value?: unknown });
+        if (!keyName || !HTTP_METHODS.has(keyName)) continue;
+        const localIdent = extractReturnedIdentifier(prop.value);
+        if (!localIdent) continue;
+        const set = bindings.get(localIdent) ?? new Set<string>();
+        set.add(keyName);
+        bindings.set(localIdent, set);
+      }
+    },
+  });
+
+  const result = new Map<string, string[]>();
+  for (const [ident, methods] of bindings) {
+    result.set(ident, [...methods].sort((a, b) => a.localeCompare(b)));
+  }
+  return result;
+}
+
+function resolvePropagatedHttpMethodsForChunk(
+  chunkName: string,
+  parentChunkName: string | null,
+  bindings?: Map<string, string[]>
+): string[] | undefined {
+  if (!bindings || bindings.size === 0) return undefined;
+  const target = (parentChunkName ?? chunkName).replace(/__part\d+$/, '');
+  const segments = target.split('::');
+  // Los chunks de sub-funciones dentro de un modulo Webpack tienen forma `base::entry_42410::x` (o `::x::helper`).
+  if (segments.length < 3) return undefined;
+  const handlerSymbol = segments[2];
+  if (!handlerSymbol) return undefined;
+  const methods = bindings.get(handlerSymbol);
+  return methods && methods.length > 0 ? [...methods] : undefined;
 }
 
 function getSingleRequireShimTarget(fnNode: {
@@ -211,12 +339,13 @@ export class AstParserService {
     const layer = this.resolveLayer(normalizedFilePath, explicitLayer, hasUseClient, hasUseServer);
     const rawChunks: RawChunkCandidate[] = [];
 
-    // Paso previo v2.0.1: detectar y desempaquetar bundles IIFE Webpack Server de Next.js (`<obj>.modules = { ... }`)
+    // Paso previo v2.0.1+: detectar y desempaquetar bundles IIFE Webpack Server de Next.js (`<obj>.modules = { ... }`)
     const webpackBundle = this.tryExtractWebpackServerBundle(ast);
     if (webpackBundle) {
-      this.emitWebpackServerChunks(rawChunks, baseFileName, webpackBundle);
+      this.emitWebpackServerChunks(rawChunks, baseFileName, normalizedFilePath, webpackBundle);
     } else {
       const effectiveMax = Math.max(400, this.maxChunkChars - headerContext.length - 64);
+      const ctx: ChunkContextConfig = { filePath: normalizedFilePath };
 
       // Nivel 1: funciones/clases/arrow functions de nivel superior (incluyendo exports)
       traverse(ast, {
@@ -231,7 +360,8 @@ export class AstParserService {
               code,
               nodePath.node.body.body,
               headerContext,
-              effectiveMax
+              effectiveMax,
+              ctx
             );
           }
           nodePath.skip();
@@ -248,7 +378,8 @@ export class AstParserService {
               code,
               nodePath.node.body.body,
               headerContext,
-              effectiveMax
+              effectiveMax,
+              ctx
             );
           }
           nodePath.skip();
@@ -272,7 +403,8 @@ export class AstParserService {
                 code,
                 innerNodes,
                 headerContext,
-                effectiveMax
+                effectiveMax,
+                ctx
               );
             }
             nodePath.skip();
@@ -289,7 +421,8 @@ export class AstParserService {
           normalizedProgramCode,
           ast.program.body,
           headerContext,
-          effectiveMax
+          effectiveMax,
+          ctx
         );
       }
     }
@@ -303,6 +436,9 @@ export class AstParserService {
         fileHasUseClient: hasUseClient,
         fileHasUseServer: hasUseServer,
         ...(candidate.extraRequires ? { extraRequires: candidate.extraRequires } : {}),
+        ...(candidate.propagatedHttpMethods
+          ? { propagatedHttpMethods: candidate.propagatedHttpMethods }
+          : {}),
         ...(candidate.forceRuntimeBoilerplate !== undefined
           ? { forceRuntimeBoilerplate: candidate.forceRuntimeBoilerplate }
           : {}),
@@ -322,6 +458,9 @@ export class AstParserService {
         partTotal: candidate.partTotal,
         contentSha256,
         rawAstCode: candidate.code,
+        ...(candidate.propagatedHttpMethods
+          ? { propagatedHttpMethods: candidate.propagatedHttpMethods }
+          : {}),
         status: facts.astMetadata.isRuntimeBoilerplate ? 'SKIPPED_RUNTIME' : 'AST_EXTRACTED',
         ...facts,
       };
@@ -477,12 +616,15 @@ export class AstParserService {
             : [];
 
       const bodyCode = bodyNodes.map((n) => generate(n).code).join('\n');
+      const httpMethodBindings = extractHttpMethodBindings(bodyCode);
+
       realModules.push({
         moduleId,
         requireParamName,
         fnNode: value as unknown as BabelNode,
         bodyNodes,
         bodyCode,
+        httpMethodBindings,
       });
     }
 
@@ -500,6 +642,7 @@ export class AstParserService {
   private emitWebpackServerChunks(
     rawChunks: RawChunkCandidate[],
     baseFileName: string,
+    filePath: string,
     bundle: ExtractedWebpackBundle
   ): void {
     const baseMeta: WebpackChunkMetadata = {
@@ -526,9 +669,13 @@ export class AstParserService {
       return;
     }
 
-    // Pasada 2: emitir solo modulos reales con `headerContext` resuelto a sus refs
+    // Pasada 2: emitir solo modulos reales. `headerContext` se calcula POR CHUNK (no por modulo completo).
     for (const mod of bundle.realModules) {
-      const { headerContext, resolvedRequires } = this.buildWebpackModuleHeaderContext(
+      const webpackHeaderLookup: WebpackChunkHeaderContext = {
+        requireParamName: mod.requireParamName,
+        moduleRequireMap: bundle.moduleRequireMap,
+      };
+      const modHeaderPreview = this.buildWebpackModuleHeaderContext(
         mod.bodyCode,
         mod.requireParamName,
         bundle.moduleRequireMap
@@ -541,27 +688,24 @@ export class AstParserService {
         ? `${baseFileName}::entry_${mod.moduleId}`
         : `${baseFileName}::mod_${mod.moduleId}`;
 
-      const effectiveMax = Math.max(400, this.maxChunkChars - headerContext.length - 64);
+      const reserveHeaderChars = Math.min(200, modHeaderPreview.headerContext.length);
+      const effectiveMax = Math.max(400, this.maxChunkChars - reserveHeaderChars - 64);
       const webpackMeta: WebpackChunkMetadata = {
         ...baseMeta,
         webpackModuleId: mod.moduleId,
       };
 
-      this.chunkHierarchically(
-        rawChunks,
-        chunkName,
-        mod.bodyCode,
-        mod.bodyNodes,
-        headerContext,
-        effectiveMax,
-        resolvedRequires,
-        webpackMeta
-      );
+      this.chunkHierarchically(rawChunks, chunkName, mod.bodyCode, mod.bodyNodes, '', effectiveMax, {
+        filePath,
+        webpackMeta,
+        httpMethodBindings: mod.httpMethodBindings,
+        webpackHeaderLookup,
+      });
     }
   }
 
   private buildWebpackModuleHeaderContext(
-    moduleCode: string,
+    chunkCode: string,
     requireParamName: string | null,
     moduleRequireMap: Map<string, string>
   ): { headerContext: string; resolvedRequires: string[] } {
@@ -571,7 +715,7 @@ export class AstParserService {
 
     const usedIds = new Set<string>();
     try {
-      const modAst = parser.parse(moduleCode, {
+      const modAst = parser.parse(chunkCode, {
         sourceType: 'unambiguous',
         plugins: ['jsx', 'typescript', 'decorators-legacy'],
       });
@@ -596,7 +740,7 @@ export class AstParserService {
       // Fallback regex si el cuerpo incluye sintaxis parcial
       const escaped = requireParamName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
       const regex = new RegExp(`\\b${escaped}\\(\\s*['"]?([a-zA-Z0-9_]+)['"]?\\s*\\)`, 'g');
-      for (const m of moduleCode.matchAll(regex)) {
+      for (const m of chunkCode.matchAll(regex)) {
         if (m[1] && moduleRequireMap.has(m[1])) {
           usedIds.add(m[1]);
         }
@@ -621,6 +765,57 @@ export class AstParserService {
 
     const headerContext = lines.length > 0 ? `${prefix}${lines.join('\n')}\n\n` : '';
     return { headerContext, resolvedRequires: [...new Set(resolvedRequires)] };
+  }
+
+  private buildCandidate(
+    params: {
+      chunkName: string;
+      parentChunkName: string | null;
+      partIndex: number | null;
+      partTotal: number | null;
+      bodyCode: string;
+      fallbackHeaderContext: string;
+      isIndivisible: boolean;
+      forceRuntimeBoilerplate?: boolean;
+    },
+    ctx: ChunkContextConfig
+  ): RawChunkCandidate {
+    let headerContext = params.fallbackHeaderContext;
+    let extraRequires = ctx.extraRequires;
+
+    // En modulos Webpack v2.0.2, `headerContext` y `extraRequires` se calculan sobre ESTE chunk especifico.
+    if (ctx.webpackHeaderLookup) {
+      const resolved = this.buildWebpackModuleHeaderContext(
+        params.bodyCode,
+        ctx.webpackHeaderLookup.requireParamName,
+        ctx.webpackHeaderLookup.moduleRequireMap
+      );
+      headerContext = resolved.headerContext;
+      extraRequires = resolved.resolvedRequires;
+    }
+
+    const propagatedHttpMethods = resolvePropagatedHttpMethodsForChunk(
+      params.chunkName,
+      params.parentChunkName,
+      ctx.httpMethodBindings
+    );
+    const fullCode = `${headerContext}${params.bodyCode}`;
+
+    return {
+      chunkName: params.chunkName,
+      parentChunkName: params.parentChunkName,
+      partIndex: params.partIndex,
+      partTotal: params.partTotal,
+      code: fullCode,
+      headerContext,
+      isIndivisible: params.isIndivisible,
+      ...(extraRequires && extraRequires.length > 0 ? { extraRequires } : {}),
+      ...(propagatedHttpMethods ? { propagatedHttpMethods } : {}),
+      ...(params.forceRuntimeBoilerplate !== undefined
+        ? { forceRuntimeBoilerplate: params.forceRuntimeBoilerplate }
+        : {}),
+      ...(ctx.webpackMeta ? { webpackMeta: ctx.webpackMeta } : {}),
+    };
   }
 
   private resolveLayer(
@@ -673,7 +868,8 @@ export class AstParserService {
   }
 
   /**
-   * Nivel 1 -> Nivel 2 (sub-funciones con nombre dejando stub) -> Nivel 3 (partes por sentencias completas).
+   * Nivel 1 -> Colapso runtime (v2.0.2) -> Nivel 2 (sub-funciones con nombre dejando stub)
+   * -> Nivel 3 (partes por sentencias completas).
    */
   private chunkHierarchically(
     out: RawChunkCandidate[],
@@ -682,26 +878,55 @@ export class AstParserService {
     innerNodes: BabelNode[],
     headerContext: string,
     effectiveMax: number,
-    extraRequires?: string[],
-    webpackMeta?: WebpackChunkMetadata
+    ctx: ChunkContextConfig
   ): void {
-    const sharedMeta = {
-      headerContext,
-      ...(extraRequires ? { extraRequires } : {}),
-      ...(webpackMeta ? { webpackMeta } : {}),
-    };
+    const hasBusiness = isBusinessCode(fullCode);
+    const parentHasRuntimeMarkers = hasRuntimeBoilerplateMarkers(fullCode, ctx.filePath);
+    const isPureRuntimeParent = isNextRuntimeBoilerplate(fullCode, ctx.filePath);
+    const propagateRuntimeToNonBusinessChildren =
+      Boolean(ctx.inheritedRuntimeContext) || parentHasRuntimeMarkers;
+
+    // v2.0.2 A: Si el padre completo es runtime puro de Next.js sin senales de negocio,
+    // colapsar en un unico chunk SKIPPED_RUNTIME sin descomponer en sub-funciones (D::d, D::g, D::g::k).
+    if (isPureRuntimeParent && !hasBusiness) {
+      out.push(
+        this.buildCandidate(
+          {
+            chunkName,
+            parentChunkName: null,
+            partIndex: null,
+            partTotal: null,
+            bodyCode: fullCode,
+            fallbackHeaderContext: headerContext,
+            isIndivisible: false,
+            forceRuntimeBoilerplate: true,
+          },
+          ctx
+        )
+      );
+      return;
+    }
+
+    const forceThisRuntime =
+      !hasBusiness && (isPureRuntimeParent || Boolean(ctx.inheritedRuntimeContext));
 
     const wrappedFull = `${headerContext}${fullCode}`;
     if (fullCode.length <= effectiveMax && wrappedFull.length <= this.maxChunkChars) {
-      out.push({
-        chunkName,
-        parentChunkName: null,
-        partIndex: null,
-        partTotal: null,
-        code: wrappedFull,
-        isIndivisible: false,
-        ...sharedMeta,
-      });
+      out.push(
+        this.buildCandidate(
+          {
+            chunkName,
+            parentChunkName: null,
+            partIndex: null,
+            partTotal: null,
+            bodyCode: fullCode,
+            fallbackHeaderContext: headerContext,
+            isIndivisible: false,
+            ...(forceThisRuntime ? { forceRuntimeBoilerplate: true } : {}),
+          },
+          ctx
+        )
+      );
       return;
     }
 
@@ -709,16 +934,31 @@ export class AstParserService {
     const extracted = this.extractNamedInnerFunctions(chunkName, fullCode);
     if (extracted.children.length > 0) {
       const parentCode = extracted.stubbedParentCode;
-      if (parentCode.length <= effectiveMax && `${headerContext}${parentCode}`.length <= this.maxChunkChars) {
-        out.push({
-          chunkName,
-          parentChunkName: null,
-          partIndex: null,
-          partTotal: null,
-          code: `${headerContext}${parentCode}`,
-          isIndivisible: false,
-          ...sharedMeta,
-        });
+      const stubbedHasBusiness = isBusinessCode(parentCode);
+      const forceParentRuntime =
+        !stubbedHasBusiness &&
+        (isNextRuntimeBoilerplate(parentCode, ctx.filePath) ||
+          propagateRuntimeToNonBusinessChildren);
+
+      if (
+        parentCode.length <= effectiveMax &&
+        `${headerContext}${parentCode}`.length <= this.maxChunkChars
+      ) {
+        out.push(
+          this.buildCandidate(
+            {
+              chunkName,
+              parentChunkName: null,
+              partIndex: null,
+              partTotal: null,
+              bodyCode: parentCode,
+              fallbackHeaderContext: headerContext,
+              isIndivisible: false,
+              ...(forceParentRuntime ? { forceRuntimeBoilerplate: true } : {}),
+            },
+            ctx
+          )
+        );
       } else {
         this.splitByStatements(
           out,
@@ -727,11 +967,15 @@ export class AstParserService {
           this.extractBodyNodesFromCode(parentCode),
           headerContext,
           effectiveMax,
-          extraRequires,
-          webpackMeta
+          ctx,
+          forceParentRuntime
         );
       }
 
+      const childCtx: ChunkContextConfig = {
+        ...ctx,
+        inheritedRuntimeContext: propagateRuntimeToNonBusinessChildren,
+      };
       for (const child of extracted.children) {
         this.chunkHierarchically(
           out,
@@ -740,8 +984,7 @@ export class AstParserService {
           this.extractBodyNodesFromCode(child.code),
           headerContext,
           effectiveMax,
-          extraRequires,
-          webpackMeta
+          childCtx
         );
       }
       return;
@@ -755,8 +998,8 @@ export class AstParserService {
       innerNodes,
       headerContext,
       effectiveMax,
-      extraRequires,
-      webpackMeta
+      ctx,
+      forceThisRuntime
     );
   }
 
@@ -934,26 +1177,29 @@ export class AstParserService {
     innerNodes: BabelNode[],
     headerContext: string,
     effectiveMax: number,
-    extraRequires?: string[],
-    webpackMeta?: WebpackChunkMetadata
+    ctx: ChunkContextConfig,
+    forceRuntimeBoilerplate = false
   ): void {
-    const sharedMeta = {
-      headerContext,
-      ...(extraRequires ? { extraRequires } : {}),
-      ...(webpackMeta ? { webpackMeta } : {}),
+    const emitSingle = (code: string, parent: string | null, partIndex: number | null, partTotal: number | null, name: string): void => {
+      const candidate = this.buildCandidate(
+        {
+          chunkName: name,
+          parentChunkName: parent,
+          partIndex,
+          partTotal,
+          bodyCode: code,
+          fallbackHeaderContext: headerContext,
+          isIndivisible: false,
+          ...(forceRuntimeBoilerplate ? { forceRuntimeBoilerplate: true } : {}),
+        },
+        ctx
+      );
+      candidate.isIndivisible = candidate.code.length > this.maxChunkChars;
+      out.push(candidate);
     };
 
     if (innerNodes.length <= 1) {
-      const fullWithHeader = `${headerContext}${fullCode}`;
-      out.push({
-        chunkName,
-        parentChunkName: null,
-        partIndex: null,
-        partTotal: null,
-        code: fullWithHeader,
-        isIndivisible: fullWithHeader.length > this.maxChunkChars,
-        ...sharedMeta,
-      });
+      emitSingle(fullCode, null, null, null, chunkName);
       return;
     }
 
@@ -975,31 +1221,13 @@ export class AstParserService {
     }
 
     if (parts.length <= 1) {
-      const fullWithHeader = `${headerContext}${fullCode}`;
-      out.push({
-        chunkName,
-        parentChunkName: null,
-        partIndex: null,
-        partTotal: null,
-        code: fullWithHeader,
-        isIndivisible: fullWithHeader.length > this.maxChunkChars,
-        ...sharedMeta,
-      });
+      emitSingle(fullCode, null, null, null, chunkName);
       return;
     }
 
     parts.forEach((partCode, idx) => {
       const partLabel = `// Parte ${idx + 1} de ${parts.length} de ${chunkName}\n`;
-      const combined = `${headerContext}${partLabel}${partCode}`;
-      out.push({
-        chunkName: `${chunkName}__part${idx + 1}`,
-        parentChunkName: chunkName,
-        partIndex: idx + 1,
-        partTotal: parts.length,
-        code: combined,
-        isIndivisible: combined.length > this.maxChunkChars,
-        ...sharedMeta,
-      });
+      emitSingle(`${partLabel}${partCode}`, chunkName, idx + 1, parts.length, `${chunkName}__part${idx + 1}`);
     });
   }
 

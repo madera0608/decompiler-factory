@@ -53,20 +53,34 @@ const KNOWN_HTTP_HEADERS = new Set([
   'cache-control',
 ]);
 
-const RUNTIME_BOILERPLATE_MARKERS = [
+const UNAMBIGUOUS_RUNTIME_MARKERS = [
   'AppRouteRouteModule',
   'NodeNextRequest',
   'NodeNextResponse',
   'withPropagatedContext',
   'webpack-runtime',
+  '@opentelemetry',
+  'RouteKind.APP_ROUTE',
+  'x-nextjs-cache',
+  'BaseServerSpan',
+  'multiZoneDraftMode',
+  'getRequestMeta',
+];
+
+const RUNTIME_BOILERPLATE_MARKERS = [
+  ...UNAMBIGUOUS_RUNTIME_MARKERS,
   '__webpack_require__',
   'opentelemetry',
-  '@opentelemetry',
   'next/dist/server/route-modules',
   'next/dist/compiled',
   'trace.getTracer',
   'getTracer(',
   'patchFetch',
+  'handleResponse',
+  'minimalMode',
+  'previousCacheEntry',
+  'next.rsc',
+  'getRootSpanAttributes',
 ];
 
 const RUNTIME_FILE_PATTERNS = [
@@ -92,6 +106,10 @@ const BUSINESS_LOGIC_PATTERNS = [
   /\busp_[a-zA-Z0-9_]+/i,
   /\.execute\s*\(/,
   /\b(SELECT\s+.+\s+FROM|INSERT\s+INTO|UPDATE\s+\[?\w+\]?\s+SET|DELETE\s+FROM|EXEC\s+\[?(?:dbo\.)?\]?\w+)\b/i,
+  /\bawait\s+[a-zA-Z0-9_$.]+\.json\s*\(/,
+  /\breq(?:uest)?\.json\s*\(/,
+  /\.headers\.get\s*\(/,
+  /\bNextResponse\b/,
 ];
 
 const MSSQL_TYPE_PATTERN = /\b(NVarChar|VarChar|Int|BigInt|Bit|Decimal|DateTime|UniqueIdentifier)\b/;
@@ -113,6 +131,7 @@ export interface ExtractMetadataOptions {
   fileHasUseClient?: boolean;
   fileHasUseServer?: boolean;
   extraRequires?: string[];
+  propagatedHttpMethods?: string[];
   forceRuntimeBoilerplate?: boolean;
   webpackMeta?: WebpackChunkMetadata;
 }
@@ -127,35 +146,40 @@ export function isBusinessCode(code: string): boolean {
   return BUSINESS_LOGIC_PATTERNS.some((pattern) => pattern.test(code));
 }
 
-export function detectRuntimeBoilerplate(code: string, filePath: string): boolean {
-  if (isBusinessCode(code)) {
-    return false;
+export function hasRuntimeBoilerplateMarkers(code: string, filePath = ''): boolean {
+  const normalizedPath = filePath.replace(/\\/g, '/');
+  if (normalizedPath && RUNTIME_FILE_PATTERNS.some((pattern) => pattern.test(normalizedPath))) {
+    return true;
   }
 
-  const normalizedPath = filePath.replace(/\\/g, '/');
-  if (RUNTIME_FILE_PATTERNS.some((pattern) => pattern.test(normalizedPath))) {
-    return true;
+  for (const marker of UNAMBIGUOUS_RUNTIME_MARKERS) {
+    if (code.includes(marker)) {
+      return true;
+    }
   }
 
   let markerHits = 0;
   for (const marker of RUNTIME_BOILERPLATE_MARKERS) {
     if (code.includes(marker)) {
       markerHits += 1;
+      if (markerHits >= 2) {
+        return true;
+      }
     }
   }
 
-  if (
-    code.includes('AppRouteRouteModule') ||
-    code.includes('NodeNextRequest') ||
-    code.includes('withPropagatedContext') ||
-    code.includes('webpack-runtime') ||
-    code.includes('@opentelemetry') ||
-    markerHits >= 2
-  ) {
-    return true;
-  }
-
   return false;
+}
+
+export function isNextRuntimeBoilerplate(code: string, filePath = ''): boolean {
+  if (isBusinessCode(code)) {
+    return false;
+  }
+  return hasRuntimeBoilerplateMarkers(code, filePath);
+}
+
+export function detectRuntimeBoilerplate(code: string, filePath: string): boolean {
+  return isNextRuntimeBoilerplate(code, filePath);
 }
 
 function normalizePackageName(specifier: string): string | null {
@@ -365,6 +389,12 @@ export class AstMetadataExtractor {
     const exports = new Set<string>();
     const routes = new Set<string>(deriveRoutesFromFilePath(options.filePath));
     const httpMethods = new Set<string>();
+    if (options.propagatedHttpMethods) {
+      for (const method of options.propagatedHttpMethods) {
+        const upper = method.toUpperCase();
+        if (HTTP_METHODS.has(upper)) httpMethods.add(upper);
+      }
+    }
     const hooks = new Set<string>();
     const components = new Set<string>();
     const storedProcedures = new Set<string>();
@@ -824,12 +854,19 @@ export class AstMetadataExtractor {
 
     const isClientComponent = /['"]use client['"]/.test(code) || Boolean(options.fileHasUseClient);
     const hasUseServer = /['"]use server['"]/.test(code) || Boolean(options.fileHasUseServer);
+    const fallbackHttpMethods = new Set<string>();
+    if (options.propagatedHttpMethods) {
+      for (const method of options.propagatedHttpMethods) {
+        const upper = method.toUpperCase();
+        if (HTTP_METHODS.has(upper)) fallbackHttpMethods.add(upper);
+      }
+    }
 
     return {
       astImports: sorted(imports),
       astExports: [],
       astRoutes: deriveRoutesFromFilePath(options.filePath),
-      astHttpMethods: [],
+      astHttpMethods: sorted(fallbackHttpMethods),
       astReactMeta: {
         isClientComponent,
         isServerComponent: !isClientComponent && (hasUseServer || options.layer === 'backend_nextjs'),

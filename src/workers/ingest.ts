@@ -6,6 +6,7 @@ import path from 'node:path';
 import { loadEnv } from '../config/env.ts';
 import { RABBITMQ_TOPOLOGY } from '../config/models.ts';
 import type { AppLayer, EmbedTaskMessage, ParsedChunkV2 } from '../domain/types.ts';
+import { AstMetadataExtractor } from '../infrastructure/ast/AstMetadataExtractor.ts';
 import { AstParserService } from '../infrastructure/ast/AstParserService.ts';
 import { PostgresRepoV2 } from '../infrastructure/database/PostgresRepoV2.ts';
 import { RabbitMQTopology } from '../infrastructure/queue/RabbitMQTopology.ts';
@@ -129,6 +130,30 @@ function printDryRunTable(chunks: ParsedChunkV2[]): void {
   console.table(rows);
 }
 
+function applyPropagatedHttpMethods(
+  chunk: ParsedChunkV2,
+  metadataExtractor: AstMetadataExtractor
+): ParsedChunkV2 {
+  if (!chunk.propagatedHttpMethods || chunk.propagatedHttpMethods.length === 0) {
+    return chunk;
+  }
+  const missing = chunk.propagatedHttpMethods.some((m) => !chunk.astHttpMethods.includes(m));
+  if (!missing) {
+    return chunk;
+  }
+  const facts = metadataExtractor.extract(chunk.rawAstCode, {
+    filePath: chunk.filePath,
+    layer: chunk.layer,
+    headerContext: chunk.astMetadata.headerContext,
+    isIndivisible: chunk.astMetadata.isIndivisible,
+    propagatedHttpMethods: chunk.propagatedHttpMethods,
+  });
+  return {
+    ...chunk,
+    astHttpMethods: facts.astHttpMethods,
+  };
+}
+
 async function main(): Promise<void> {
   const env = loadEnv();
   const args = process.argv.slice(2);
@@ -148,18 +173,24 @@ async function main(): Promise<void> {
   const dryRun = args.includes('--dry-run');
 
   const targetDir = resolveTargetDir(folderArg, env.inputDir);
-  const astService = new AstParserService({ maxChunkChars: env.pipeline.maxChunkChars });
+  const metadataExtractor = new AstMetadataExtractor();
+  const astService = new AstParserService({
+    maxChunkChars: env.pipeline.maxChunkChars,
+    metadataExtractor,
+  });
 
   const files = await collectFiles(astService, targetDir, isBundle);
   console.log(
-    `[Ingest v2.0.1] Proyecto="${projectName}" | Dir="${targetDir}" | Archivos=${files.length} | MAX_CHUNK_CHARS=${env.pipeline.maxChunkChars} | dryRun=${dryRun}`
+    `[Ingest v2.0.2] Proyecto="${projectName}" | Dir="${targetDir}" | Archivos=${files.length} | MAX_CHUNK_CHARS=${env.pipeline.maxChunkChars} | dryRun=${dryRun}`
   );
 
   if (dryRun) {
     const allChunks: ParsedChunkV2[] = [];
     for (const filePath of files) {
       const relativePath = path.relative(targetDir, filePath).replace(/\\/g, '/');
-      const chunks = await astService.formatAndChunkFile(filePath, relativePath, layer);
+      const chunks = (await astService.formatAndChunkFile(filePath, relativePath, layer)).map(
+        (chunk) => applyPropagatedHttpMethods(chunk, metadataExtractor)
+      );
       allChunks.push(...chunks);
     }
     printDryRunTable(allChunks);
@@ -186,7 +217,9 @@ async function main(): Promise<void> {
       const relativePath = path.relative(targetDir, filePath).replace(/\\/g, '/');
       console.log(`\n[AST] Analizando: ${relativePath}`);
 
-      const chunks = await astService.formatAndChunkFile(filePath, relativePath, layer);
+      const chunks = (await astService.formatAndChunkFile(filePath, relativePath, layer)).map(
+        (chunk) => applyPropagatedHttpMethods(chunk, metadataExtractor)
+      );
       console.log(`[AST] Fragmentos generados: ${chunks.length}`);
 
       for (const chunk of chunks) {
@@ -223,7 +256,7 @@ async function main(): Promise<void> {
     }
 
     console.log(
-      `\n[Ingest v2.0.1] Resumen: total=${totalChunks}, encolados=${enqueuedChunks}, skipped_runtime=${skippedRuntime}, sin_cambios=${unchangedChunks}, errores=${failedChunks}`
+      `\n[Ingest v2.0.2] Resumen: total=${totalChunks}, encolados=${enqueuedChunks}, skipped_runtime=${skippedRuntime}, sin_cambios=${unchangedChunks}, errores=${failedChunks}`
     );
   } finally {
     await queue.close();
@@ -237,7 +270,7 @@ const isDirectRun =
 
 if (isDirectRun) {
   main().catch((err) => {
-    console.error('[Ingest v2.0.1] Error fatal:', err);
+    console.error('[Ingest v2.0.2] Error fatal:', err);
     process.exit(1);
   });
 }
