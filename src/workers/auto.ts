@@ -14,6 +14,8 @@ import { AstParserService } from '../infrastructure/ast/AstParserService.ts';
 import {
   ProjectScannerService,
   TRIVIAL_STUB_MAX_CHARS,
+  classifyVendorModule,
+  isCoreBusinessFile,
   type ProjectScanResult,
   type SkippedFileEntry,
 } from '../infrastructure/ast/ProjectScannerService.ts';
@@ -22,9 +24,12 @@ import { RabbitMQTopology } from '../infrastructure/queue/RabbitMQTopology.ts';
 import { runAssemble } from './assemble.ts';
 import { runWorkerStage } from './runWorker.ts';
 
+export type AutoScope = 'all' | 'core';
+
 export interface AutoCliOptions {
   targetArg?: string;
   projectName?: string;
+  scope: AutoScope;
   dryRun: boolean;
   deterministicOnly: boolean;
   fastOnly: boolean;
@@ -50,6 +55,14 @@ export function parseAutoArgs(args: string[]): AutoCliOptions {
   const help = args.includes('--help') || args.includes('-h');
   const targetArg = args.find((a) => !a.startsWith('-'));
   const projectName = parseFlagValue(args, '--project=');
+  const rawScope = parseFlagValue(args, '--scope=');
+  let scope: AutoScope = 'all';
+  if (rawScope !== undefined) {
+    if (rawScope !== 'all' && rawScope !== 'core') {
+      throw new Error(`Valor invalido para --scope="${rawScope}" (usa: all | core).`);
+    }
+    scope = rawScope;
+  }
   const dryRun = args.includes('--dry-run');
   const includeNightly = args.includes('--include-nightly');
   const fastOnly = args.includes('--fast-only') && !includeNightly;
@@ -71,6 +84,7 @@ export function parseAutoArgs(args: string[]): AutoCliOptions {
   return {
     ...(targetArg !== undefined ? { targetArg } : {}),
     ...(projectName !== undefined ? { projectName } : {}),
+    scope,
     dryRun,
     deterministicOnly,
     fastOnly,
@@ -84,13 +98,14 @@ export function parseAutoArgs(args: string[]): AutoCliOptions {
 
 function printHelp(): void {
   console.log(`
-decompiler-factory v2.1.0 — Full-Project Autopilot
+decompiler-factory v2.1.1 — Full-Project Autopilot
 
 Uso:
   npm run auto -- <ruta_proyecto_epay> [flags]
 
 Flags:
   --project=<nombre>     Nombre de proyecto (default: PROJECT_NAME en .env o "epay")
+  --scope=all|core       Alcance LLM: "all" (default) o "core" (solo api_route + shared con negocio/SPs)
   --dry-run              Descubre, clasifica vendor/runtime y muestra ETA sin escribir ni tocar PG/RabbitMQ
   --deterministic-only   Genera output/<project>/recovered/, PROJECT_MAP.md y project_index.json (sin LLM/PG/RabbitMQ)
                          [modo por defecto si no se indica --fast-only ni --include-nightly]
@@ -118,16 +133,19 @@ function printScanSummary(scan: ProjectScanResult, label: string): void {
     `  Archivos JS: total=${s.totalFilesDiscovered} | negocio=${s.businessFiles} | vendor_omitidos=${s.skippedVendorFiles} | runtime_omitidos=${s.skippedRuntimeFiles}`
   );
   console.log(
-    `  Capas negocio: backend_nextjs=${s.apiRoutesCount} | shared=${s.sharedChunksCount} | frontend_react=${s.frontendChunksCount}`
+    `  Capas negocio: api_route=${s.apiRoutesCount} | page_server=${s.serverPagesCount} | shared=${s.sharedChunksCount} | frontend_react=${s.frontendChunksCount}`
   );
   console.log(
-    `  Modulos: negocio=${s.totalBusinessModules} | shims_omitidos=${s.skippedShimModules} | stubs_triviales=${s.skippedStubModules} | chunks_LLM_est=${s.estimatedBusinessChunks}`
+    `  Modulos: negocio=${s.totalBusinessModules} | vendor_intra_ruta=${s.skippedVendorModules} | shims_omitidos=${s.skippedShimModules} | stubs_triviales=${s.skippedStubModules} | chunks_LLM_all=${s.estimatedBusinessChunks} | chunks_LLM_core=${s.coreEstimatedChunks}`
   );
   console.log(
     `  Artefactos: usp_* unicos=${s.uniqueStoredProcedures.length} | envVars unicas=${s.uniqueEnvVars.length} | deps_package.json=${scan.project.declaredDependencies.length}`
   );
   console.log(
-    `  ETA estimada: --fast-only=${formatSeconds(scan.etaEstimate.fastOnlySeconds)} (${scan.etaEstimate.fastOnlyChunks} chunks 1.5b) | --include-nightly=${formatSeconds(scan.etaEstimate.includeNightlySeconds)} (+${scan.etaEstimate.nightlyChunks} chunks 7b)`
+    `  ETA (--scope=all):  --fast-only=${formatSeconds(scan.etaEstimate.fastOnlySeconds)} (${scan.etaEstimate.fastOnlyChunks}x 1.5b + ${scan.etaEstimate.docsForFastChunks}x granite4) | --include-nightly=${formatSeconds(scan.etaEstimate.includeNightlySeconds)} (+${scan.etaEstimate.nightlyChunks}x 7b)`
+  );
+  console.log(
+    `  ETA (--scope=core): --fast-only=${formatSeconds(scan.coreEtaEstimate.fastOnlySeconds)} (${scan.coreEtaEstimate.fastOnlyChunks}x 1.5b + ${scan.coreEtaEstimate.docsForFastChunks}x granite4) | --include-nightly=${formatSeconds(scan.coreEtaEstimate.includeNightlySeconds)} (+${scan.coreEtaEstimate.nightlyChunks}x 7b)`
   );
 
   if (scan.skippedFiles.length > 0) {
@@ -205,6 +223,35 @@ function enrichChunkForAuto(
     scan.moduleMap,
     chunk.filePath
   );
+  const wpModId =
+    chunk.astMetadata.webpackModuleId !== undefined && chunk.astMetadata.webpackModuleId !== null
+      ? String(chunk.astMetadata.webpackModuleId)
+      : null;
+  const mapEntry = wpModId
+    ? scan.moduleMap.entries
+        .get(wpModId)
+        ?.find((e) => e.sourceFile === chunk.filePath) ?? scan.moduleMap.byId.get(wpModId)
+    : undefined;
+  const isMapVendor = Boolean(mapEntry?.isVendor && mapEntry.skipCategory === 'vendor_dependency');
+  const modVendorCheck = isMapVendor
+    ? {
+        isVendor: true,
+        skipCategory: 'vendor_dependency' as const,
+        matchedVendorPackage: mapEntry?.matchedVendorPackage ?? null,
+      }
+    : classifyVendorModule(chunk.rawAstCode, {
+        filePath: chunk.filePath,
+        layer: chunk.layer,
+        declaredDependencies: scan.moduleMap.declaredDependencies,
+        storedProcedures: chunk.astSqlArtifacts.storedProcedures,
+        httpMethods: chunk.astHttpMethods,
+        isEntryModule:
+          wpModId !== null &&
+          chunk.astMetadata.entryModuleId !== undefined &&
+          chunk.astMetadata.entryModuleId !== null &&
+          wpModId === String(chunk.astMetadata.entryModuleId),
+      });
+
   const trimmedLen = chunk.rawAstCode.trim().length;
   const isTrivialStub =
     trimmedLen < TRIVIAL_STUB_MAX_CHARS &&
@@ -212,8 +259,10 @@ function enrichChunkForAuto(
     chunk.astHttpMethods.length === 0 &&
     chunk.astExports.length === 0;
 
-  const skipCategory =
-    chunk.status === 'SKIPPED_RUNTIME'
+  const isVendorSkip = modVendorCheck.isVendor;
+  const skipCategory = isVendorSkip
+    ? 'vendor_dependency'
+    : chunk.status === 'SKIPPED_RUNTIME'
       ? chunk.astMetadata.skipCategory ?? 'framework_runtime'
       : isTrivialStub
         ? 'trivial_stub'
@@ -221,11 +270,12 @@ function enrichChunkForAuto(
 
   return {
     ...chunk,
-    status: isTrivialStub ? 'SKIPPED_RUNTIME' : chunk.status,
+    status: isVendorSkip || isTrivialStub ? 'SKIPPED_RUNTIME' : chunk.status,
     astMetadata: {
       ...chunk.astMetadata,
       ...(skipCategory ? { skipCategory } : {}),
-      ...(isTrivialStub ? { isRuntimeBoilerplate: true } : {}),
+      ...(isVendorSkip ? { matchedVendorPackage: modVendorCheck.matchedVendorPackage } : {}),
+      ...(isVendorSkip || isTrivialStub ? { isRuntimeBoilerplate: true } : {}),
       ...(resolvedRefs.length > 0 ? { resolvedModuleRefs: resolvedRefs } : {}),
     },
   };
@@ -258,11 +308,12 @@ async function runIncrementalIngest(
   env: AppEnvConfig,
   scanner: ProjectScannerService,
   scan: ProjectScanResult,
-  options: { reset: boolean; skipDocs: boolean; maxLlmChunks?: number }
+  options: { reset: boolean; skipDocs: boolean; scope: AutoScope; maxLlmChunks?: number }
 ): Promise<{
   totalChunks: number;
   enqueuedChunks: number;
   skippedChunks: number;
+  skippedByScope: number;
   resumedUnchanged: number;
   deferredByLimit: number;
 }> {
@@ -277,6 +328,7 @@ async function runIncrementalIngest(
   let totalChunks = 0;
   let enqueuedChunks = 0;
   let skippedChunks = 0;
+  let skippedByScope = 0;
   let resumedUnchanged = 0;
   let deferredByLimit = 0;
 
@@ -298,8 +350,12 @@ async function runIncrementalIngest(
       totalChunks += 1;
     }
 
-    // Procesar solo archivos de negocio reales
+    // Procesar solo archivos de negocio reales (filtrados por --scope=all|core)
     for (const rf of scan.recoveredFiles) {
+      if (options.scope === 'core' && !isCoreBusinessFile(rf)) {
+        skippedByScope += 1;
+        continue;
+      }
       const parsedChunks = (
         await astService.formatAndChunkFile(rf.absolutePath, rf.relativePath, rf.layer)
       ).map((chunk) =>
@@ -342,7 +398,14 @@ async function runIncrementalIngest(
       }
     }
 
-    return { totalChunks, enqueuedChunks, skippedChunks, resumedUnchanged, deferredByLimit };
+    return {
+      totalChunks,
+      enqueuedChunks,
+      skippedChunks,
+      skippedByScope,
+      resumedUnchanged,
+      deferredByLimit,
+    };
   } finally {
     await queue.close().catch(() => undefined);
     await repo.close().catch(() => undefined);
@@ -397,15 +460,16 @@ async function main(): Promise<void> {
 
   stage += 1;
   console.log(
-    `\n[Auto ${stage}/${totalStages}] Ingesta incremental${cli.reset ? ' (--reset)' : ' (reanudable)'}...`
+    `\n[Auto ${stage}/${totalStages}] Ingesta incremental (scope=${cli.scope}${cli.reset ? ', --reset' : ', reanudable'})...`
   );
   const ingestStats = await runIncrementalIngest(env, scanner, scan, {
     reset: cli.reset,
     skipDocs: cli.skipDocs,
+    scope: cli.scope,
     ...(cli.maxLlmChunks !== undefined ? { maxLlmChunks: cli.maxLlmChunks } : {}),
   });
   console.log(
-    `[Auto ${stage}/${totalStages}] total=${ingestStats.totalChunks} | encolados=${ingestStats.enqueuedChunks} | omitidos=${ingestStats.skippedChunks} | reanudados_ok=${ingestStats.resumedUnchanged} | diferidos_limite=${ingestStats.deferredByLimit}`
+    `[Auto ${stage}/${totalStages}] total=${ingestStats.totalChunks} | encolados=${ingestStats.enqueuedChunks} | omitidos=${ingestStats.skippedChunks} | fuera_scope=${ingestStats.skippedByScope} | reanudados_ok=${ingestStats.resumedUnchanged} | diferidos_limite=${ingestStats.deferredByLimit}`
   );
 
   stage += 1;
@@ -438,6 +502,7 @@ async function main(): Promise<void> {
     registerSignalHandlers: true,
   });
 
+  const activeEta = cli.scope === 'core' ? scan.coreEtaEstimate : scan.etaEstimate;
   if (cli.includeNightly) {
     stage += 1;
     console.log(
@@ -447,7 +512,7 @@ async function main(): Promise<void> {
       env,
       exitWhenEmpty: true,
       skipDocs: cli.skipDocs,
-      totalHint: scan.etaEstimate.nightlyChunks,
+      totalHint: activeEta.nightlyChunks,
       registerSignalHandlers: true,
     });
 
@@ -460,7 +525,7 @@ async function main(): Promise<void> {
         env,
         exitWhenEmpty: true,
         skipDocs: false,
-        totalHint: scan.etaEstimate.nightlyChunks,
+        totalHint: activeEta.nightlyChunks,
         registerSignalHandlers: true,
       });
     }
@@ -491,7 +556,7 @@ async function main(): Promise<void> {
   }
 
   console.log(
-    `[Auto] Pipeline v2.1.0 finalizado en ${formatSeconds(Math.round((Date.now() - startedAt) / 1000))}.`
+    `[Auto] Pipeline v2.1.1 finalizado en ${formatSeconds(Math.round((Date.now() - startedAt) / 1000))}.`
   );
 }
 
@@ -501,7 +566,7 @@ const isDirectRun =
 
 if (isDirectRun) {
   main().catch((err) => {
-    console.error('[Auto v2.1.0] Error fatal:', err);
+    console.error('[Auto v2.1.1] Error fatal:', err);
     process.exit(1);
   });
 }
