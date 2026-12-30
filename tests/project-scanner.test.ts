@@ -244,8 +244,8 @@ async function createMiniEpayProject(): Promise<{ rootDir: string; outRoot: stri
     'utf-8'
   );
 
-  // 390.js en formato SequenceExpression minificado (como Next.js real)
-  const chunk390Code = `"use strict";exports.id=390,exports.ids=[390],exports.modules={41222:(a,b,c)=>{"use strict";c.d(b,{createFlow:()=>createFlow});var db=c(22161);async function createFlow(userId){const enabled=!0;const apiKey=process.env.EPAY_FLOW_KEY;return db.request().input("userId",userId).input("k",apiKey||void 0).execute("usp_flowrequest_create")}}};`;
+  // 390.js en formato SequenceExpression minificado (incluye usp_*, .execute() no-usp y sp_prepare/sp_execute/sp_unprepare)
+  const chunk390Code = `"use strict";exports.id=390,exports.ids=[390],exports.modules={41222:(a,b,c)=>{"use strict";c.d(b,{createFlow:()=>createFlow,addDoc:()=>addDoc,voidInv:()=>voidInv});var db=c(22161);async function createFlow(userId){const enabled=!0;const apiKey=process.env.EPAY_FLOW_KEY;return db.request().input("userId",userId).input("k",apiKey||void 0).execute("usp_flowrequest_create")}async function addDoc(d){return db.request().input("d",d).execute("addConvergeDoc")}async function voidInv(id){await db.request().execute("sp_prepare");await db.request().execute("sp_execute");await db.request().execute("sp_unprepare");return db.request().input("id",id).execute("api_invoice_void")}}};`;
   await fs.writeFile(
     path.join(rootDir, '.next', 'server', 'chunks', '390.js'),
     chunk390Code,
@@ -415,9 +415,11 @@ describe('ProjectScannerService v2.1.1', () => {
         await fs.readFile(path.join(written.projectOutDir, 'project_index.json'), 'utf-8')
       ) as { version: string; summary: { skippedVendorModules: number; uniqueStoredProcedures: string[] } };
 
-      assert.equal(indexJson.version, '2.1.1');
+      assert.equal(indexJson.version, '2.1.2');
       assert.ok(indexJson.summary.skippedVendorModules >= 5);
       assert.deepEqual(indexJson.summary.uniqueStoredProcedures, [
+        'addConvergeDoc',
+        'api_invoice_void',
         'usp_ach_consent_log_create',
         'usp_ach_debit_info_tmp_create',
         'usp_flowrequest_create',
@@ -425,6 +427,150 @@ describe('ProjectScannerService v2.1.1', () => {
       assert.ok(mapMd.includes('--scope=core'));
       assert.ok(mapMd.includes('readable-stream'));
       assert.ok(mapMd.includes('/doc/[nu_doc]/plaid'));
+    } finally {
+      await fs.rm(rootDir, { recursive: true, force: true });
+    }
+  });
+
+  it('v2.1.2: BFS intra-ruta poda mod_48 -> mod_147 alcanzables solo via SDK y preserva entry/helper', async () => {
+    const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), 'df-v212-bfs-'));
+    try {
+      await fs.mkdir(path.join(rootDir, '.next', 'server', 'app', 'api', 'square', 'charge'), {
+        recursive: true,
+      });
+      await fs.writeFile(
+        path.join(rootDir, 'package.json'),
+        JSON.stringify({ dependencies: { square: '^40.0.0', next: '^15.5.12' } }),
+        'utf-8'
+      );
+      const code = `(() => {
+        var a = {};
+        a.id = 7100, a.ids = [7100], a.modules = {
+          90001: (a, b, c) => {
+            "use strict";
+            c.d(b, { POST: () => postCharge });
+            var helper = c(90010);
+            var sdk = c(90020);
+            async function postCharge(req) {
+              const body = await req.json();
+              const res = await sdk.pay(body);
+              return helper.ok(res);
+            }
+          },
+          90010: (a, b, c) => {
+            "use strict";
+            function ok(data) { return NextResponse.json({ ok: true, data }); }
+            b.ok = ok;
+          },
+          90020: (a, b, c) => {
+            "use strict";
+            var low = c(48);
+            class SquareClient { constructor() { this.url = "https://connect.squareup.com"; } }
+            class SquareError extends Error {}
+            b.pay = (x) => low.run(new SquareClient(), x, SquareError);
+          },
+          90021: (a, b, c) => {
+            "use strict";
+            const schema = serialization.object({ a: "core/schemas", b: "RequestOptions" });
+            b.schema = schema;
+          },
+          48: (a, b, c) => {
+            "use strict";
+            var deeper = c(147);
+            b.run = (client, x) => deeper.transform(client, x);
+          },
+          147: (a, b, c) => {
+            "use strict";
+            b.transform = (client, x) => ({ c: client, x, tag: "internal-node" });
+          }
+        };
+        var r = require("../../../../webpack-runtime.js");
+        r.C(a);
+        module.exports = r.X(0, [], () => r(r.s = 90001));
+      })();`;
+      await fs.writeFile(
+        path.join(rootDir, '.next', 'server', 'app', 'api', 'square', 'charge', 'route.js'),
+        code,
+        'utf-8'
+      );
+
+      const scanner = new ProjectScannerService();
+      const result = await scanner.scanProject(rootDir, { projectName: 'epay' });
+      const sq = result.recoveredFiles.find((f) => f.relativePath.includes('square/charge/route.js'));
+      assert.ok(sq, 'square/charge/route.js debe recuperarse');
+      assert.deepEqual(sq.moduleIds, ['90001', '90010']);
+      assert.equal(sq.skippedVendorModules, 4); // 90020, 90021 (semillas) + 48, 147 (podados BFS)
+      assert.equal(sq.recoveredCode.includes('internal-node'), false);
+      assert.ok(sq.recoveredCode.includes('postCharge'));
+      assert.ok(sq.recoveredCode.includes('function ok('));
+    } finally {
+      await fs.rm(rootDir, { recursive: true, force: true });
+    }
+  });
+
+  it('v2.1.2: clasifica zod (3128/4395), next/dist (9543), jose mixto (7025) y preserva 8511', async () => {
+    const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), 'df-v212-shared-'));
+    try {
+      await fs.mkdir(path.join(rootDir, '.next', 'server', 'chunks'), { recursive: true });
+      await fs.writeFile(
+        path.join(rootDir, 'package.json'),
+        JSON.stringify({ dependencies: { zod: '^3.24.0', jose: '^5.0.0', mssql: '^11.0.0', 'next-auth': '^4.24.0', next: '^15.5.12' } }),
+        'utf-8'
+      );
+
+      // 3128.js (zod puro)
+      await fs.writeFile(
+        path.join(rootDir, '.next', 'server', 'chunks', '3128.js'),
+        `exports.id=3128,exports.ids=[3128],exports.modules={31280:(a,b)=>{const z={${'ZodIssueCode,"zod",ZodParsedType,'.repeat(5)}};b.z=z}};`,
+        'utf-8'
+      );
+      // 4395.js (zod con falsos positivos `api/` en strings, 0 NextResponse, 0 SQL)
+      await fs.writeFile(
+        path.join(rootDir, '.next', 'server', 'chunks', '4395.js'),
+        `exports.id=4395,exports.ids=[4395],exports.modules={43950:(a,b)=>{const docs=["api/v1/schema","api/v2/ref",${'ZodError,addIssueToContext,"zod",'.repeat(5)}];b.docs=docs}};`,
+        'utf-8'
+      );
+      // 9543.js (>= 5 next/dist, 0 NextResponse, 0 .execute)
+      await fs.writeFile(
+        path.join(rootDir, '.next', 'server', 'chunks', '9543.js'),
+        `exports.id=9543,exports.ids=[9543],exports.modules={95430:(a,b)=>{const refs=["next/dist/a","next/dist/b","next/dist/c","next/dist/d","next/dist/e"];b.refs=refs}};`,
+        'utf-8'
+      );
+      // 7025.js mixto: submodulo jose puro + submodulo mssql/next-auth
+      await fs.writeFile(
+        path.join(rootDir, '.next', 'server', 'chunks', '7025.js'),
+        `exports.id=7025,exports.ids=[7025],exports.modules={70251:(a,b)=>{const joseInfo={err:"JOSEError",hdr:"decodeProtectedHeader",ver:"JWSSignatureVerificationFailed",fn:"CompactSign"};b.joseInfo=joseInfo},70252:(a,b)=>{const authCfg={provider:"next-auth",db:"mssql",note:"decodeProtectedHeader JOSEError JWSSignatureVerificationFailed"};b.authCfg=authCfg}};`,
+        'utf-8'
+      );
+      // 8511.js ambiguo (crypto) -> debe conservarse intacto
+      await fs.writeFile(
+        path.join(rootDir, '.next', 'server', 'chunks', '8511.js'),
+        `exports.id=8511,exports.ids=[8511],exports.modules={85110:(a,b)=>{const cryptoHelper={alg:"aes-256-gcm",name:"epayCrypto",len:32};b.cryptoHelper=cryptoHelper}};`,
+        'utf-8'
+      );
+
+      const scanner = new ProjectScannerService();
+      const result = await scanner.scanProject(rootDir, { projectName: 'epay' });
+
+      const s3128 = result.skippedFiles.find((s) => s.relativePath.endsWith('/3128.js'));
+      const s4395 = result.skippedFiles.find((s) => s.relativePath.endsWith('/4395.js'));
+      const s9543 = result.skippedFiles.find((s) => s.relativePath.endsWith('/9543.js'));
+      assert.equal(s3128?.skipCategory, 'vendor_dependency');
+      assert.equal(s3128?.matchedVendorPackage, 'zod');
+      assert.equal(s4395?.skipCategory, 'vendor_dependency');
+      assert.equal(s4395?.matchedVendorPackage, 'zod');
+      assert.equal(s9543?.skipCategory, 'framework_runtime');
+      assert.equal(s9543?.matchedVendorPackage, 'next');
+
+      const r7025 = result.recoveredFiles.find((f) => f.relativePath.endsWith('/7025.js'));
+      assert.ok(r7025, '7025.js debe recuperarse conservando el submodulo mssql/next-auth');
+      assert.deepEqual(r7025.moduleIds, ['70252']);
+      assert.equal(r7025.recoveredCode.includes('CompactSign'), false);
+      assert.ok(r7025.recoveredCode.includes('next-auth'));
+
+      const r8511 = result.recoveredFiles.find((f) => f.relativePath.endsWith('/8511.js'));
+      assert.ok(r8511, '8511.js ambiguo (crypto) debe conservarse en recovered/');
+      assert.deepEqual(r8511.moduleIds, ['85110']);
     } finally {
       await fs.rm(rootDir, { recursive: true, force: true });
     }
@@ -466,5 +612,9 @@ describe('ProjectScannerService v2.1.1', () => {
     assert.equal(core.reset, true);
 
     assert.throws(() => parseAutoArgs(['/srv/epay', '--scope=invalid']), /--scope/);
+
+    const only = parseAutoArgs(['/srv/epay', '--fast-only', '--only=390.js, ach/consent']);
+    assert.deepEqual(only.onlyPatterns, ['390.js', 'ach/consent']);
+    assert.throws(() => parseAutoArgs(['/srv/epay', '--only=  ,  ']), /--only/);
   });
 });

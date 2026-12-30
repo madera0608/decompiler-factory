@@ -1,7 +1,7 @@
 // src/infrastructure/ast/ProjectScannerService.ts
-// Escaner global Next.js standalone (v2.1.1): descubrimiento automatico, exclusion de manifiestos/paginas
-// de runtime, indice Webpack cruzado (con soporte SequenceExpression), filtro vendor intra-ruta
-// protegido por regla de oro de negocio, desminificacion AST y ETA realista por scope (core/all).
+// Escaner global Next.js standalone (v2.1.2): descubrimiento automatico, exclusion de manifiestos/paginas
+// de runtime, indice Webpack cruzado (SequenceExpression), poda BFS vendor intra-ruta, filtros zod/next/jose,
+// conteo completo de stored procedures (usp_* + .execute), desminificacion AST y ETA realista.
 
 import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
@@ -174,13 +174,21 @@ const VENDOR_RULES: VendorRule[] = [
   {
     pkg: 'jose',
     requirePackage: true,
-    strongMarkers: ['JOSEError', 'decodeProtectedHeader'],
+    strongMarkers: ['JOSEError', 'decodeProtectedHeader', 'JWSSignatureVerificationFailed'],
     markers: [
       'CompactSign',
       'jwtVerify',
       'decodeProtectedHeader',
       'JOSEError',
       'JWSSignatureVerificationFailed',
+      'SignJWT',
+      'compactDecrypt',
+      'flattenedVerify',
+      'FlattenedSign',
+      'jwtDecrypt',
+      'EncryptJWT',
+      'CompactEncrypt',
+      'GeneralJWS',
     ],
     minMarkerHits: 3,
   },
@@ -284,9 +292,17 @@ const EMBEDDED_SDK_INTERNAL_MARKERS = [
   'openapi',
 ];
 
+const SQL_DRIVER_INTERNALS = new Set(['sp_prepare', 'sp_execute', 'sp_unprepare']);
 const CUSTOM_SP_RE = /\busp_[a-zA-Z0-9_]+/i;
 const GOLDEN_BUSINESS_RE =
   /\bNextResponse\b|\busp_[a-zA-Z0-9_]+|\bpool\.request\s*\(|\.execute\s*\(|\breq(?:uest)?\.json\s*\(|\bawait\s+[a-zA-Z0-9_$.]+\.json\s*\(|\bgetServerSession\b/i;
+const SHARED_BUSINESS_PROTECT_RE =
+  /\bNextResponse\b|\busp_[a-zA-Z0-9_]+|\bpool\.request\s*\(|\.execute\s*\(|\bgetServerSession\b/i;
+const JOSE_SUBMODULE_PROTECT_RE = /\bmssql\b|\bnext-auth\b/i;
+const ZOD_SIGNATURE_RE =
+  /\bzod\b|ZodIssueCode|ZodParsedType|addIssueToContext|ZodError|ZodFirstPartyTypeKind/gi;
+const NEXT_DIST_RE = /next\/dist\//g;
+const SDK_RUNTIME_ENV_RE = /^(?:NODE_ENV|DEBUG|SQUARE_|STRIPE_|PLAID_|FERN_)/;
 const ROUTE_HANDLER_RE = /\bNextResponse\b|\bRouteKind\.APP_ROUTE\b/;
 const FRONTEND_APP_HINT_RE = /\b\/api\/[a-zA-Z0-9_/-]+|\busp_[a-zA-Z0-9_]+/;
 
@@ -453,7 +469,7 @@ export interface ProjectScanSummary {
 }
 
 export interface ProjectIndexJson {
-  version: '2.1.1';
+  version: '2.1.2';
   projectName: string;
   generatedAt: string;
   rootDir: string;
@@ -777,8 +793,9 @@ function extractModuleQuickFacts(
           callee.property.name === 'execute' &&
           arg0?.type === 'StringLiteral'
         ) {
-          if (CUSTOM_SP_RE.test(arg0.value)) {
-            spSet.add(arg0.value);
+          const spName = arg0.value.trim();
+          if (spName && !SQL_DRIVER_INTERNALS.has(spName.toLowerCase())) {
+            spSet.add(spName);
           }
         }
       },
@@ -920,6 +937,73 @@ function hasGoldenBusinessSignals(code: string, storedProcedures?: string[]): bo
   return GOLDEN_BUSINESS_RE.test(code);
 }
 
+function hasCustomBusinessEnvVar(envVars: string[]): boolean {
+  return envVars.some((name) => !SDK_RUNTIME_ENV_RE.test(name));
+}
+
+/**
+ * Poda por alcanzabilidad (BFS) para rutas servidor con SDK embebido (square/stripe/plaid).
+ * Arranca en `entryModuleId` y NO cruza nodos semilla `vendor_dependency`.
+ */
+export function pruneUnreachableVendorModules(
+  modules: RawWebpackModuleInfo[],
+  initialVendorIds: Set<string>,
+  options: {
+    dominantSdkPackage: string;
+    protectedModuleIds: Set<string>;
+  }
+): Set<string> {
+  const pruned = new Set<string>();
+  if (initialVendorIds.size < 2) {
+    return pruned;
+  }
+
+  const byId = new Map<string, RawWebpackModuleInfo>();
+  for (const mod of modules) {
+    byId.set(mod.moduleId, mod);
+  }
+
+  const entryId =
+    modules.find((m) => m.entryModuleId !== null)?.entryModuleId !== undefined &&
+    modules.find((m) => m.entryModuleId !== null)?.entryModuleId !== null
+      ? String(modules.find((m) => m.entryModuleId !== null)!.entryModuleId)
+      : null;
+  if (!entryId || !byId.has(entryId)) {
+    return pruned;
+  }
+
+  const reachable = new Set<string>();
+  const queue: string[] = [entryId];
+  while (queue.length > 0) {
+    const currentId = queue.shift()!;
+    if (reachable.has(currentId)) continue;
+    // Detener BFS en nodos semilla vendor_dependency para no alcanzar hijos internos del SDK
+    if (initialVendorIds.has(currentId) && currentId !== entryId) continue;
+
+    reachable.add(currentId);
+    const mod = byId.get(currentId);
+    if (!mod) continue;
+    for (const refId of mod.referencedModuleIds) {
+      if (!reachable.has(refId) && byId.has(refId) && !initialVendorIds.has(refId)) {
+        queue.push(refId);
+      }
+    }
+  }
+
+  for (const mod of modules) {
+    if (mod.isShim || mod.isStub || mod.reexportTargetId) continue;
+    if (initialVendorIds.has(mod.moduleId)) continue;
+    if (reachable.has(mod.moduleId)) continue;
+    if (mod.moduleId === entryId || options.protectedModuleIds.has(mod.moduleId)) continue;
+    if (hasGoldenBusinessSignals(mod.bodyCode, mod.storedProcedures)) continue;
+    if (hasCustomBusinessEnvVar(mod.envVars)) continue;
+
+    pruned.add(mod.moduleId);
+  }
+
+  return pruned;
+}
+
 /**
  * Clasificador determinista a nivel de modulo Webpack (incluye filtro intra-ruta de SDKs).
  */
@@ -951,6 +1035,9 @@ export function classifyVendorModule(
     return { isVendor: false, skipCategory: null, matchedVendorPackage: null, reason: null };
   }
 
+  // Proteger submodulos con mssql/next-auth frente a descarte por firmas jose (ej. 7025.js mixto)
+  const hasAuthOrSqlPkg = JOSE_SUBMODULE_PROTECT_RE.test(trimmed);
+
   // Trivial stub (< 65 chars sin SPs, sin rutas, sin exports de negocio)
   if (trimmed.length < TRIVIAL_STUB_MAX_CHARS && !/\bexport\b/.test(trimmed)) {
     return {
@@ -979,6 +1066,9 @@ export function classifyVendorModule(
     allowNextFrameworkRule: !isPageOrLayout,
   });
   if (match) {
+    if (match.pkg === 'jose' && hasAuthOrSqlPkg) {
+      return { isVendor: false, skipCategory: null, matchedVendorPackage: null, reason: null };
+    }
     if (isStaticAppChunk && !['react-dom', 'scheduler', 'swr'].includes(match.pkg)) {
       return { isVendor: false, skipCategory: null, matchedVendorPackage: null, reason: null };
     }
@@ -1045,13 +1135,44 @@ export function classifyVendorFile(
   const isChunkFile = isServerChunk || isFrontendVendorCandidate;
 
   const hasCustomSp = CUSTOM_SP_RE.test(rawCode) || modules.some((m) => m.hasCustomSql);
+  const hasSharedBusinessSignal = SHARED_BUSINESS_PROTECT_RE.test(rawCode) || hasCustomSp;
   const hasApiRoute =
     normalizedPath.includes('/app/api/') ||
-    modules.some((m) => m.httpMethods.length > 0) ||
+    modules.some((m) => m.httpMethods.length > 0 && !isServerChunk) ||
     /\bNextResponse\b/.test(rawCode);
 
-  if (hasCustomSp || hasApiRoute) {
+  if (hasCustomSp || hasApiRoute || (isServerChunk && hasSharedBusinessSignal)) {
     return { isVendor: false, skipCategory: null, matchedVendorPackage: null, reason: null };
+  }
+
+  // Reglas definitivas v2.1.2 para shared/chunks/*.js sin NextResponse/usp_*/.execute(/pool.request(/getServerSession
+  if (isServerChunk && !hasSharedBusinessSignal) {
+    // 1. Zod (3128.js, 4395.js): ignora menciones sueltas `api/` en strings/comentarios de zod
+    const zodHits = (rawCode.match(ZOD_SIGNATURE_RE) ?? []).length;
+    if (zodHits >= 10) {
+      return {
+        isVendor: true,
+        skipCategory: 'vendor_dependency',
+        matchedVendorPackage: 'zod',
+        reason: `Chunk vendor zod (${Math.round(file.sizeBytes / 1024)} KB, ${zodHits} firmas zod)`,
+      };
+    }
+
+    // 2. next/dist (9543.js) -> framework_runtime (no vendor_dependency)
+    const nextDistHits = (rawCode.match(NEXT_DIST_RE) ?? []).length;
+    if (nextDistHits >= 5) {
+      return {
+        isVendor: true,
+        skipCategory: 'framework_runtime',
+        matchedVendorPackage: 'next',
+        reason: `Chunk runtime Next.js (${Math.round(file.sizeBytes / 1024)} KB, ${nextDistHits} refs next/dist)`,
+      };
+    }
+
+    // 3. No descartar archivos mixtos con mssql/next-auth (ej. 7025.js): filtrar por submodulo
+    if (JOSE_SUBMODULE_PROTECT_RE.test(rawCode)) {
+      return { isVendor: false, skipCategory: null, matchedVendorPackage: null, reason: null };
+    }
   }
 
   if (isChunkFile) {
@@ -1914,9 +2035,9 @@ export class ProjectScannerService {
         } else if (mod.isShim) {
           skipCategory = 'framework_runtime';
         } else if (fileVendor.isVendor) {
-          isVendor = true;
+          isVendor = fileVendor.skipCategory !== 'framework_runtime';
           matchedVendorPackage = fileVendor.matchedVendorPackage;
-          skipCategory = 'vendor_dependency';
+          skipCategory = fileVendor.skipCategory ?? 'vendor_dependency';
         } else if (!mod.reexportTargetId) {
           const isEntryModule =
             mod.entryModuleId !== null && mod.moduleId === String(mod.entryModuleId);
@@ -2029,7 +2150,7 @@ export class ProjectScannerService {
       );
 
       if (fileVendor.isVendor) {
-        // Tambien acumular shims y stubs reales presentes dentro del archivo vendor
+        // Tambien acumular shims y stubs reales presentes dentro del archivo vendor/runtime
         for (const mod of item.modules) {
           if (mod.isShim || mod.reexportTargetId) skippedShimModules += 1;
           else if (mod.isStub) skippedStubModules += 1;
@@ -2038,7 +2159,7 @@ export class ProjectScannerService {
           relativePath: item.file.relativePath,
           layer: item.file.layer,
           sizeBytes: item.file.sizeBytes,
-          skipCategory: 'vendor_dependency',
+          skipCategory: fileVendor.skipCategory ?? 'vendor_dependency',
           matchedVendorPackage: fileVendor.matchedVendorPackage,
           reason: fileVendor.reason ?? 'Archivo clasificado como vendor',
         });
@@ -2064,16 +2185,14 @@ export class ProjectScannerService {
         const externalChunkIds = new Set<number>();
         let fileSkippedVendorMods = 0;
 
+        // Pre-clasificacion de modulos para poda BFS en rutas con SDK embebido
+        const initialVendorIds = new Set<string>();
+        const protectedModuleIds = new Set<string>();
+        const preClassified = new Map<string, VendorClassification>();
+
         for (const mod of item.modules) {
           for (const cid of mod.externalChunkIds) externalChunkIds.add(cid);
-          if (mod.isStub) {
-            skippedStubModules += 1;
-            continue;
-          }
-          if (mod.isShim || mod.reexportTargetId) {
-            skippedShimModules += 1;
-            continue;
-          }
+          if (mod.isStub || mod.isShim || mod.reexportTargetId) continue;
 
           const isEntry =
             mod.entryModuleId !== null && mod.moduleId === String(mod.entryModuleId);
@@ -2082,6 +2201,9 @@ export class ProjectScannerService {
             moduleMap,
             item.file.relativePath
           );
+          if (isEntry || callsBusinessModule) {
+            protectedModuleIds.add(mod.moduleId);
+          }
 
           const modClass = classifyVendorModule(mod.bodyCode, {
             filePath: item.file.relativePath,
@@ -2093,6 +2215,71 @@ export class ProjectScannerService {
             callsBusinessModule,
             embeddedSdkPackage,
           });
+          preClassified.set(mod.moduleId, modClass);
+          if (modClass.isVendor) {
+            initialVendorIds.add(mod.moduleId);
+          }
+        }
+
+        const bfsPrunedIds =
+          embeddedSdkPackage && !isPageServer && item.file.layer === 'backend_nextjs'
+            ? pruneUnreachableVendorModules(item.modules, initialVendorIds, {
+                dominantSdkPackage: embeddedSdkPackage,
+                protectedModuleIds,
+              })
+            : new Set<string>();
+
+        // Reflejar modulos podados por BFS en moduleMap para que auto.ts tampoco los encole
+        if (bfsPrunedIds.size > 0 && embeddedSdkPackage) {
+          for (const prunedId of bfsPrunedIds) {
+            const list = moduleMap.entries.get(prunedId);
+            if (list) {
+              for (const entry of list) {
+                if (entry.sourceFile === item.file.relativePath) {
+                  entry.isVendor = true;
+                  entry.matchedVendorPackage = embeddedSdkPackage;
+                  entry.skipCategory = 'vendor_dependency';
+                }
+              }
+            }
+            const byIdEntry = moduleMap.byId.get(prunedId);
+            if (byIdEntry && byIdEntry.sourceFile === item.file.relativePath) {
+              byIdEntry.isVendor = true;
+              byIdEntry.matchedVendorPackage = embeddedSdkPackage;
+              byIdEntry.skipCategory = 'vendor_dependency';
+            }
+          }
+        }
+
+        for (const mod of item.modules) {
+          if (mod.isStub) {
+            skippedStubModules += 1;
+            continue;
+          }
+          if (mod.isShim || mod.reexportTargetId) {
+            skippedShimModules += 1;
+            continue;
+          }
+
+          if (bfsPrunedIds.has(mod.moduleId)) {
+            skippedVendorModules += 1;
+            fileSkippedVendorMods += 1;
+            continue;
+          }
+
+          const isEntry =
+            mod.entryModuleId !== null && mod.moduleId === String(mod.entryModuleId);
+          const modClass =
+            preClassified.get(mod.moduleId) ??
+            classifyVendorModule(mod.bodyCode, {
+              filePath: item.file.relativePath,
+              layer: item.file.layer,
+              declaredDependencies: declaredDepsSet,
+              storedProcedures: mod.storedProcedures,
+              httpMethods: isPageServer ? [] : mod.httpMethods,
+              isEntryModule: isEntry,
+              embeddedSdkPackage,
+            });
 
           if (modClass.skipCategory === 'trivial_stub') {
             skippedStubModules += 1;
@@ -2393,7 +2580,7 @@ export class ProjectScannerService {
     const coreEtaEstimate = computeEtaFromFiles(coreFiles, skipDocs);
 
     const projectIndex: ProjectIndexJson = {
-      version: '2.1.1',
+      version: '2.1.2',
       projectName: project.projectName,
       generatedAt: new Date().toISOString(),
       rootDir: project.rootDir,
@@ -2562,7 +2749,7 @@ function buildRecoveredHeaderLines(params: {
   resolvedRefs: ResolvedModuleRef[];
 }): string[] {
   const lines: string[] = [
-    `// Recuperado deterministamente (v2.1.1 sin LLM) | proyecto=${params.projectName} | origen=${params.relativePath}`,
+    `// Recuperado deterministamente (v2.1.2 sin LLM) | proyecto=${params.projectName} | origen=${params.relativePath}`,
     `// Capa=${params.layer} | modulos=[${params.moduleIds.join(', ')}] | externalChunks=[${params.externalChunkIds.join(', ')}]${params.skippedVendorModules > 0 ? ` | vendorModsOmitidos=${params.skippedVendorModules}` : ''}`,
   ];
 
@@ -2618,7 +2805,7 @@ export function buildProjectMapMarkdown(index: ProjectIndexJson): string {
     `| Stubs triviales omitidos (\`trivial_stub\`) | ${s.skippedStubModules} |`,
     `| Chunks de negocio estimados (\`--scope=all\`) | ${s.estimatedBusinessChunks} |`,
     `| Chunks core estimados (\`--scope=core\`: API + shared negocio) | ${s.coreEstimatedChunks} |`,
-    `| Stored Procedures únicos (\`usp_*\`) | ${s.uniqueStoredProcedures.length} |`,
+    `| Stored Procedures únicos (\`usp_*\` + \`.execute()\`) | ${s.uniqueStoredProcedures.length} |`,
     `| Variables \`process.env.*\` descubiertas | ${s.uniqueEnvVars.length} |`,
     '',
     '## Estimación de Tiempo LLM',

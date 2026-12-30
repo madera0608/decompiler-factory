@@ -1,4 +1,4 @@
-# decompiler-factory v2.1.1
+# decompiler-factory v2.1.2
 
 Pipeline local de ingeniería inversa AST + RAG + Ollama `0.40.26` multi-modelo para la aplicación **epay** (Next.js `^15.5.12` + React `^19.1.0` compilado en modo standalone, **sin source maps `.map`**).
 
@@ -73,23 +73,23 @@ Modelos retirados: `nomic-embed-text`, `qwen2:7b`, `qwen2:1.5b`, `qwen2:0.5b`, `
 
 Todas las colas son durables, consumen con `prefetch(1)` y aplican hasta `QUEUE_MAX_RETRIES=2` reintentos con header `x-retry-count` antes de enviar a `q.dlq`.
 
-## Inicio Rápido (`v2.1.1` Autopilot — 1 comando)
+## Inicio Rápido (`v2.1.2` Autopilot — 1 comando)
 
 ```bash
 # 1) Recuperación determinista inmediata (sin LLM, PG ni RabbitMQ): genera recovered/, PROJECT_MAP.md y project_index.json
 npm run auto -- /ruta/a/epay-standalone --project=epay --deterministic-only
 
-# 2) Vista previa con clasificación vendor/runtime/intra-ruta y ETAs (core vs all) sin escribir archivos
+# 2) Vista previa con clasificación vendor/runtime/BFS y ETAs (core vs all) sin escribir archivos
 npm run auto -- /ruta/a/epay-standalone --project=epay --dry-run
 
-# 3) Pipeline rápido enfocado en API + shared de negocio (ej. 390.js) sin esperar páginas/frontend
-npm run auto -- /ruta/a/epay-standalone --project=epay --fast-only --scope=core
+# 3) Pipeline rápido focalizado en módulos prioritarios (--only) o en todo el core (--scope=core)
+npm run auto -- /ruta/a/epay-standalone --project=epay --fast-only --scope=core --only=390.js,ach/consent,clover/charge
 
 # 4) Pipeline completo con reconstrucción pesada 7b para módulos complejos (+ segunda pasada docs)
 npm run auto -- /ruta/a/epay-standalone --project=epay --include-nightly --scope=core
 ```
 
-*(Flags extra: `--scope=all|core`, `--skip-docs`, `--max-llm-chunks=<N>`, `--reset`, `--help`.)*
+*(Flags extra: `--scope=all|core`, `--only=<p1,p2,...>`, `--skip-docs`, `--max-llm-chunks=<N>`, `--reset`, `--help`.)*
 
 ## Despliegue Paso a Paso en Ubuntu 24.04 LTS
 
@@ -152,4 +152,5 @@ npm run auto -- /ruta/a/epay-standalone --project=epay --include-nightly --scope
 - [docs/versions/v2.0.4.md](docs/versions/v2.0.4.md) — Histórico inmutable v2.0.4 (aislamiento RAG anti-alucinación, preservación de exports Webpack e higiene de prompts/validador)
 - [docs/versions/v2.1.0.md](docs/versions/v2.1.0.md) — Histórico inmutable v2.1.0 (Full-Project Autopilot: escáner global, clasificador vendor, `recovered/`, `PROJECT_MAP.md` y `npm run auto`)
 - [docs/versions/v2.1.1.md](docs/versions/v2.1.1.md) — Histórico inmutable v2.1.1 (filtro vendor intra-ruta para `square/charge`, exclusión de manifiestos/polyfills, rescate de `(pages)/`, `SequenceExpression` en Webpack, `--scope=all|core` y ETA real)
+- [docs/versions/v2.1.2.md](docs/versions/v2.1.2.md) — Histórico inmutable v2.1.2 (estabilización final `v2.1.x`: poda BFS vendor intra-ruta, filtros `zod`/`next`/`jose`, conteo real de SPs y flag `--only`)
 - [docs/sync/LATEST_HANDOFF.md](docs/sync/LATEST_HANDOFF.md) — Reporte mutable de sincronización Gemini ↔ Antigravity

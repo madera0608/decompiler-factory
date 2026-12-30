@@ -1,56 +1,64 @@
-# SINCRONIZACIÓN GEMINI ↔ ANTIGRAVITY — `decompiler-factory` v2.1.1
+# SINCRONIZACIÓN GEMINI ↔ ANTIGRAVITY — `decompiler-factory` v2.1.2
 
 ## 1. Estado de Git
 - **Rama actual:** `feat/v2-benchmarked-stack` (sin `git push`).
-- **Archivos protegidos e inmutables verificados intactos:** `sql/002_v2_schema.sql`, `package-lock.json`, `docs/versions/v1.0.0.md`, `docs/versions/v1.1.0.md`, `docs/versions/v2.0.0.md`, `docs/versions/v2.0.1.md`, `docs/versions/v2.0.2.md`, `docs/versions/v2.0.3.md`, `docs/versions/v2.0.4.md`, `docs/versions/v2.1.0.md`.
+- **Archivos protegidos e inmutables verificados intactos:** `sql/002_v2_schema.sql`, `package-lock.json`, `src/infrastructure/ollama/OllamaClient.ts`, `src/infrastructure/validation/CodeValidatorService.ts`, `src/infrastructure/queue/RabbitMQTopology.ts`, `src/infrastructure/database/PostgresRepoV2.ts`, `docs/versions/v1.0.0.md`–`v2.1.1.md`.
 - **Resumen de `git status --short` (incluyendo este archivo actualizado):**
   - Modificados (`M`):
-    - `README.md` (`v2.1.1`, uso `--scope=core`, enlace a `docs/versions/v2.1.1.md`)
-    - `package.json` (`version: "2.1.1"`, sin cambios en dependencias)
+    - `README.md` (`v2.1.2`, uso `--only=...`, enlace a `docs/versions/v2.1.2.md`)
+    - `package.json` (`version: "2.1.2"`, sin cambios en dependencias)
     - `docs/sync/LATEST_HANDOFF.md`
     - `src/infrastructure/ast/ProjectScannerService.ts`
     - `src/workers/auto.ts`
     - `tests/project-scanner.test.ts`
   - Nuevos (`??`):
-    - `docs/versions/v2.1.1.md`
-- **Mensaje de commit sugerido:**
-  `fix(v2.1.1): filter intra-route Square SDK modules, Next manifests/polyfills and frontend vendor bundles, rescue app pages, fix SequenceExpression unpack and add --scope=core`
+    - `docs/versions/v2.1.2.md`
+- **Commit y tag sugeridos (cierre de `v2.1.x`):**
+  - Commit: `fix(v2.1.2): add BFS intra-route vendor pruning, zod/next/jose rules, full SP counting and --only flag`
+  - Tag: `git tag -a v2.1.2-stable -m "Stable v2.1.2 Full-Project Autopilot"`
 
 ## 2. Archivos Modificados / Creados
 - **`src/infrastructure/ast/ProjectScannerService.ts`:**
-  - Excluyó `*_client-reference-manifest.js` y `.next/server/pages/{_error,_app,_document,404,500}.js` como `framework_runtime`.
-  - Añadió regla `readable-stream` (`validateAbortSignal`, `isReadableNodeStream`, `isWritableNodeStream`, `kIsDestroyed`, `kControllerErrorFunction`, `aggregateTwoErrors`, `hideStackFrames`, `ArrayPrototypeIncludes`, `errorOrDestroy`, `undestroy`, `AbortError`, `destroyer`), `react-hook-form`, `@tanstack`, y amplió `square` (`SquareClient`, `SquareEnvironment`, `SquareError`, `SquareVersion`, `BearerAuthProvider`, `core/fetcher`, `core/schemas`, `serialization`).
-  - Implementó `detectEmbeddedSdkPackage` + filtro *vendor* intra-ruta en `classifyVendorModule` (omitidos contabilizados en `skippedVendorModules`), protegido por la regla de oro (`isEntryModule`, `callsBusinessModule`, `NextResponse`, `usp_*`, `pool.request()`, `.execute(`, `req.json()`/`await *.json()`, `getServerSession`).
-  - En `frontend_react/chunks/`, omite bundles hash de terceros (`^[0-9a-f]{8}-` o `^\d+-` fuera de `/app/`) `> 100 KB` con firmas vendor o sin `/api/` ni `usp_*` como `vendor_dependency`.
-  - Protegió `app/**/page.js|layout.js|loading.js|error.js|not-found.js|default.js|template.js` (`isNextAppPageOrLayout`) para que nunca se clasifiquen como `vendor_dependency: 'next'` (se recuperan si tienen negocio o se omiten como `framework_runtime`).
-  - Añadió `collectAssignmentExpressionsFromStatements` para desempaquetar `exports.id=...,exports.ids=...,exports.modules={...}` y `a.id=...,a.modules={...}` dentro de `SequenceExpression` minificadas (corrige `shims_omitidos=1` y `sharedChunks[].moduleIds: []`).
-  - Separó `apiRoutes` con `type: 'api_route' | 'page_server'`, derivando `route` exclusivamente desde la ruta de archivo (corrige `plaid/page.js` → `/doc/[nu_doc]/plaid` sin `httpMethods: ['POST']`).
-  - Recalculó ETA realista (`1.5b` ~`45s`, `granite4` ~`65s`, `7b` ~`260s`, `embed` ~`0.2s`), separando `docsForFastChunks` y `docsForNightlyChunks`, e incorporando `coreEtaEstimate` (`--scope=core`) y `isCoreBusinessFile`.
-  - Actualizó `ProjectIndexJson.version` a `'2.1.1'`, cabeceras `recovered/` a `v2.1.1` y tablas de `PROJECT_MAP.md`.
+  - Exportó `pruneUnreachableVendorModules`: en rutas servidor (`route.js`) con SDK embebido (`>= 2` semillas `vendor_dependency` de `square`/`stripe`/`plaid`), ejecuta BFS desde `entryModuleId` sin atravesar nodos semilla vendor; poda módulos inalcanzables que carezcan de marcadores de negocio (`NextResponse`, `usp_*`, `.execute(`, `pool.request()`, `req.json()`/`await *.json()`, `getServerSession`, `callsBusinessModule` o `process.env.*` ajenos a `NODE_ENV`/`DEBUG`/`SQUARE_`/`STRIPE_`/`PLAID_`/`FERN_`), reflejándolos también en `moduleMap` para que `auto.ts` no los encole.
+  - En `classifyVendorFile` para `shared/chunks/*.js` sin `NextResponse`/`usp_*`/`.execute(`/ `pool.request(`/`getServerSession`:
+    - `>= 10` firmas `zod` (`ZOD_SIGNATURE_RE`) → `vendor_dependency` (`zod`), ignorando menciones sueltas `api/`.
+    - `>= 5` refs `next/dist/` (`NEXT_DIST_RE`) → `framework_runtime` (`next`).
+    - Archivos mixtos con `mssql` o `next-auth` (como `7025.js`) nunca se descartan enteros: solo se omiten submódulos `jose` puros (`>= 3` firmas `jose` ampliadas sin `mssql`/`next-auth`/SQL/`NextResponse`).
+    - No se agregó regla agresiva para `crypto`, preservando `8511.js`.
+  - Corrigió la rama `if (fileVendor.isVendor)` en `scanProject` para respetar `fileVendor.skipCategory` (así `9543.js` se registra como `framework_runtime`, no `vendor_dependency`).
+  - Amplió `extractModuleQuickFacts` para contar **todos** los literales `.execute("<nombre>")` además de `usp_*`, excluyendo únicamente `sp_prepare`, `sp_execute` y `sp_unprepare` (`SQL_DRIVER_INTERNALS`).
+  - Actualizó `ProjectIndexJson.version` a `'2.1.2'`, cabeceras `recovered/` a `v2.1.2` y etiqueta de SPs en `PROJECT_MAP.md`.
 - **`src/workers/auto.ts`:**
-  - Añadió `--scope=all|core` (validado en `parseAutoArgs`, default `'all'`), logs de `vendor_intra_ruta`, `api_route`/`page_server`, ETA para `--scope=all` y `--scope=core`, contador `fuera_scope` en ingestión incremental.
-  - En `enrichChunkForAuto`, también descarta como `SKIPPED_RUNTIME` (`vendor_dependency`) los módulos intra-ruta marcados en `scan.moduleMap` o `classifyVendorModule` para evitar que pasen a `code_modules_v2`/Ollama.
-- **`tests/project-scanner.test.ts`:** ampliado con cobertura para manifiestos, `pages/_error.js`, `6956.js` (`readable-stream`), `6957.js` (`swr`), `aaea2bcf-vendor123.js`, `square/charge/route.js` (5 módulos SDK omitidos intra-ruta, `POST chargeHandler` preservado), `pagar/[invoiceId]/page.js`, `plaid/page.js` (`/doc/[nu_doc]/plaid`), `sharedChunks[390.js].moduleIds: ['41222']`, `shims_omitidos > 1`, coherencia de ETA y `--scope=all|core`.
-- **Documentación:** nuevo `docs/versions/v2.1.1.md` (inmutable), `package.json` (`2.1.1`), `README.md` y `docs/sync/LATEST_HANDOFF.md`.
+  - Añadió `--only=<patron1,patron2,...>` (parseado/validado en `parseAutoArgs`, matching substring case-insensitive sobre `filePath` o `chunkName`).
+  - En `--deterministic-only` y `--dry-run`, conserva el mapa completo e informa cuántos archivos y chunks coinciden con `--only=...`.
+  - En `runIncrementalIngest`, omite los chunks fuera de `--only` (contador `fuera_only`).
+  - Actualizó banner, `--help` y logs a `v2.1.2`.
+- **`tests/project-scanner.test.ts`:**
+  - Amplió el fixture de `390.js` con `.execute("addConvergeDoc")`, `.execute("api_invoice_void")` y `sp_prepare`/`sp_execute`/`sp_unprepare` (validando exclusión de internos del driver).
+  - Añadió test BFS intra-ruta (`square/charge/route.js`: `entry` + `helper` conservados; `sdk_root`, `sdk_schema`, `mod_48`, `mod_147` podados como `vendor_dependency: 'square'`).
+  - Añadió test `zod` (`3128.js`, `4395.js` con `api/` sueltos), `next/dist` (`9543.js`), `jose` mixto (`7025.js` conserva `mssql`/`next-auth`) y `8511.js` ambiguo (`crypto` conservado).
+  - Añadió test de `--only=390.js, ach/consent` y validación de valor vacío.
+- **Documentación:** nuevo `docs/versions/v2.1.2.md` (inmutable), `package.json` (`2.1.2`), `README.md` y `docs/sync/LATEST_HANDOFF.md`.
 
 ## 3. Decisiones Técnicas y Desviaciones
-- **Causa raíz real de `shims_omitidos=1`, `sharedChunks.moduleIds: []` y `plaid/page.js` como `/api/ach/consent`:** `extractRawWebpackModules` solo inspeccionaba `AssignmentExpression` de primer nivel dentro del bloque, ignorando `exports.id=...,exports.ids=...,exports.modules={...}` cuando Next.js/SWC los minifica como `SequenceExpression`. Al fallar el desempaquetado, `390.js`/`1692.js`/`5873.js`/`6956.js` y `plaid/page.js` caían en la rama `else` (sin `moduleIds` ni conteo de shims, y tomando literales `/api/...` de `facts.astRoutes`). Corregido de raíz en `collectAssignmentExpressionsFromStatements` + derivación estricta de `route` desde el path.
-- **Protección de módulos `shared` en `--scope=core`:** `isCoreBusinessFile` incluye todo `api_route` y todo `shared` con `storedProcedures.length > 0 || moduleIds.length > 0 || exports.length > 0` (los chunks vendor/polyfill ya quedan filtrados antes).
-- **Cero desperdicio en PostgreSQL/Ollama para SDK intra-ruta:** además del filtro en `recovered/`, `auto.ts` cruza cada chunk con `scan.moduleMap` en `enrichChunkForAuto` para omitir los mismos módulos *vendor* intra-ruta antes de encolarlos a `q.embed`.
-- **Heurística de módulos DTO/serializer en rutas con SDK embebido:** además de firmas explícitas (`SquareClient`, `SquareError`, `serialization`, `core/schemas`, `core/fetcher`, `BearerAuthProvider`, `ApiError`), clasifica clases/objetos grandes (`>= 600` chars) de serialización/errores dentro de una ruta donde ya se detectó SDK fuerte (`square`/`stripe`/`plaid`), siempre protegidos por la regla de oro.
-- **Fixtures del test `6956.js` vs `swr`:** `6956.js` prueba ahora `readable-stream` (como en `epay` real) y se añadió `6957.js` para seguir cubriendo `swr`.
+- **Protección de módulos `process.env.*` durante poda BFS:** `hasCustomBusinessEnvVar` protege cualquier módulo no alcanzable que lea variables de entorno distintas a `NODE_ENV`, `DEBUG`, `SQUARE_*`, `STRIPE_*`, `PLAID_*`, `FERN_*`.
+- **Conteo real de `55+` SPs sin romper contrato JSON:** `summary.uniqueStoredProcedures` y `storedProcedures` conservan sus nombres de campo e incluyen ahora tanto `usp_*` como cualquier `.execute("<nombre>")` distinto de `sp_prepare`/`sp_execute`/`sp_unprepare`.
+- **Compatibilidad de `5873.js`:** al contener `NextResponse`, `SHARED_BUSINESS_PROTECT_RE` impide descartar el archivo entero; el filtrado por submódulo sigue omitiendo `next/dist`/`pino`/`@opentelemetry` y conservando cualquier módulo con `NextResponse`.
 
 ## 4. Resultados Exactos de Verificación
 - **`npm run typecheck` (`tsc --noEmit`):** **PASS** (exit code `0`, 0 errores).
-- **`npm test` (`node --import tsx --test tests/*.test.ts`):** **PASS** (exit code `0`, `56` tests, `6` suites, `56` pass, `0` fail, `3289.2664 ms`).
+- **`npm test` (`node --import tsx --test tests/*.test.ts`):** **PASS** (exit code `0`, `58` tests, `6` suites, `58` pass, `0` fail, `3409.325 ms`).
   - `AstParserService + AstMetadataExtractor`: 11/11 PASS.
   - `CodeValidatorService`: 14/14 PASS.
   - `OllamaClient payloads (Ollama 0.40.26)`: 18/18 PASS.
-  - `ProjectScannerService v2.1.1`: 3/3 PASS.
+  - `ProjectScannerService v2.1.1` (suite incluye v2.1.1 + 2 nuevos tests v2.1.2): 5/5 PASS.
   - `ingest resolveTargetDir (sin input/input/)`: 1/1 PASS.
   - `runWorker enrutamiento hibrido determinista v2.0.1`: 9/9 PASS.
 
-## 5. 2 Comandos Mínimos para Re-ejecutar en Ubuntu
+## 5. Comandos Mínimos para Ejecutar y Congelar en Ubuntu
 1. `git checkout feat/v2-benchmarked-stack && git pull && npm run typecheck && npm test`
-2. `npm run auto -- /home/admin-ia/home/admin-ia/stanalone/ --project=epay --deterministic-only`
-   *(revisar el nuevo `output/epay/PROJECT_MAP.md` verificando el desplome de `square/charge/route.js`, `skippedVendorModules`, `shims_omitidos`, `sharedChunks[390.js].moduleIds`, rescate de `(pages)/` y las nuevas ETAs de `--scope=core` vs `--scope=all` antes de lanzar `--fast-only --scope=core`)*
+2. Validar `epay` completo en determinista (revisar desplome de `square/charge/route.js`, `3128.js`/`4395.js` omitidos como `zod`, `9543.js` como `framework_runtime`, `7025.js` mixto, `8511.js` preservado y `>= 55` SPs únicos):
+   `npm run auto -- /home/admin-ia/home/admin-ia/stanalone/ --project=epay --deterministic-only`
+3. Congelar versión estable y lanzar prueba focalizada opcional con IA:
+   `git tag -a v2.1.2-stable -m "Stable v2.1.2 Full-Project Autopilot"`
+   `npm run auto -- /home/admin-ia/home/admin-ia/stanalone/ --project=epay --fast-only --scope=core --only=390.js,ach/consent,clover/charge`

@@ -1,5 +1,5 @@
 // src/workers/auto.ts
-// Orquestador unico v2.1.0: descubrimiento, clasificacion vendor/runtime,
+// Orquestador unico v2.1.2: descubrimiento, clasificacion vendor/runtime,
 // recuperacion determinista inmediata (`recovered/` + `PROJECT_MAP.md`) y pipeline LLM opcional.
 //
 // Uso: npm run auto -- <ruta_proyecto_epay> [flags]
@@ -30,6 +30,7 @@ export interface AutoCliOptions {
   targetArg?: string;
   projectName?: string;
   scope: AutoScope;
+  onlyPatterns: string[];
   dryRun: boolean;
   deterministicOnly: boolean;
   fastOnly: boolean;
@@ -63,6 +64,17 @@ export function parseAutoArgs(args: string[]): AutoCliOptions {
     }
     scope = rawScope;
   }
+  const rawOnly = parseFlagValue(args, '--only=');
+  let onlyPatterns: string[] = [];
+  if (rawOnly !== undefined) {
+    onlyPatterns = rawOnly
+      .split(',')
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean);
+    if (onlyPatterns.length === 0) {
+      throw new Error(`Valor invalido para --only="${rawOnly}" (indica al menos un patron).`);
+    }
+  }
   const dryRun = args.includes('--dry-run');
   const includeNightly = args.includes('--include-nightly');
   const fastOnly = args.includes('--fast-only') && !includeNightly;
@@ -85,6 +97,7 @@ export function parseAutoArgs(args: string[]): AutoCliOptions {
     ...(targetArg !== undefined ? { targetArg } : {}),
     ...(projectName !== undefined ? { projectName } : {}),
     scope,
+    onlyPatterns,
     dryRun,
     deterministicOnly,
     fastOnly,
@@ -96,9 +109,15 @@ export function parseAutoArgs(args: string[]): AutoCliOptions {
   };
 }
 
+function matchesOnlyFilter(value: string, patterns: string[]): boolean {
+  if (patterns.length === 0) return true;
+  const lower = value.toLowerCase();
+  return patterns.some((p) => lower.includes(p));
+}
+
 function printHelp(): void {
   console.log(`
-decompiler-factory v2.1.1 — Full-Project Autopilot
+decompiler-factory v2.1.2 — Full-Project Autopilot
 
 Uso:
   npm run auto -- <ruta_proyecto_epay> [flags]
@@ -106,6 +125,7 @@ Uso:
 Flags:
   --project=<nombre>     Nombre de proyecto (default: PROJECT_NAME en .env o "epay")
   --scope=all|core       Alcance LLM: "all" (default) o "core" (solo api_route + shared con negocio/SPs)
+  --only=<p1,p2,...>     Filtra ejecucion LLM a archivos/chunks cuya ruta o nombre coincida (case-insensitive)
   --dry-run              Descubre, clasifica vendor/runtime y muestra ETA sin escribir ni tocar PG/RabbitMQ
   --deterministic-only   Genera output/<project>/recovered/, PROJECT_MAP.md y project_index.json (sin LLM/PG/RabbitMQ)
                          [modo por defecto si no se indica --fast-only ni --include-nightly]
@@ -139,7 +159,7 @@ function printScanSummary(scan: ProjectScanResult, label: string): void {
     `  Modulos: negocio=${s.totalBusinessModules} | vendor_intra_ruta=${s.skippedVendorModules} | shims_omitidos=${s.skippedShimModules} | stubs_triviales=${s.skippedStubModules} | chunks_LLM_all=${s.estimatedBusinessChunks} | chunks_LLM_core=${s.coreEstimatedChunks}`
   );
   console.log(
-    `  Artefactos: usp_* unicos=${s.uniqueStoredProcedures.length} | envVars unicas=${s.uniqueEnvVars.length} | deps_package.json=${scan.project.declaredDependencies.length}`
+    `  Artefactos: SPs unicos (usp_* + .execute)=${s.uniqueStoredProcedures.length} | envVars unicas=${s.uniqueEnvVars.length} | deps_package.json=${scan.project.declaredDependencies.length}`
   );
   console.log(
     `  ETA (--scope=all):  --fast-only=${formatSeconds(scan.etaEstimate.fastOnlySeconds)} (${scan.etaEstimate.fastOnlyChunks}x 1.5b + ${scan.etaEstimate.docsForFastChunks}x granite4) | --include-nightly=${formatSeconds(scan.etaEstimate.includeNightlySeconds)} (+${scan.etaEstimate.nightlyChunks}x 7b)`
@@ -308,12 +328,19 @@ async function runIncrementalIngest(
   env: AppEnvConfig,
   scanner: ProjectScannerService,
   scan: ProjectScanResult,
-  options: { reset: boolean; skipDocs: boolean; scope: AutoScope; maxLlmChunks?: number }
+  options: {
+    reset: boolean;
+    skipDocs: boolean;
+    scope: AutoScope;
+    onlyPatterns: string[];
+    maxLlmChunks?: number;
+  }
 ): Promise<{
   totalChunks: number;
   enqueuedChunks: number;
   skippedChunks: number;
   skippedByScope: number;
+  skippedByOnly: number;
   resumedUnchanged: number;
   deferredByLimit: number;
 }> {
@@ -329,6 +356,7 @@ async function runIncrementalIngest(
   let enqueuedChunks = 0;
   let skippedChunks = 0;
   let skippedByScope = 0;
+  let skippedByOnly = 0;
   let resumedUnchanged = 0;
   let deferredByLimit = 0;
 
@@ -371,6 +399,15 @@ async function runIncrementalIngest(
           continue;
         }
 
+        if (
+          options.onlyPatterns.length > 0 &&
+          !matchesOnlyFilter(chunk.filePath, options.onlyPatterns) &&
+          !matchesOnlyFilter(chunk.chunkName, options.onlyPatterns)
+        ) {
+          skippedByOnly += 1;
+          continue;
+        }
+
         const alreadyDone =
           !options.reset &&
           upsert.unchanged &&
@@ -403,6 +440,7 @@ async function runIncrementalIngest(
       enqueuedChunks,
       skippedChunks,
       skippedByScope,
+      skippedByOnly,
       resumedUnchanged,
       deferredByLimit,
     };
@@ -435,6 +473,21 @@ async function main(): Promise<void> {
 
   if (cli.dryRun) {
     printScanSummary(scan, 'Auto --dry-run');
+  }
+
+  if (cli.onlyPatterns.length > 0) {
+    const matchedFiles = scan.recoveredFiles.filter(
+      (rf) =>
+        matchesOnlyFilter(rf.relativePath, cli.onlyPatterns) ||
+        rf.moduleIds.some((id) => matchesOnlyFilter(id, cli.onlyPatterns))
+    );
+    const matchedChunks = matchedFiles.reduce((acc, rf) => acc + rf.estimatedBusinessChunks, 0);
+    console.log(
+      `  Filtro --only=${cli.onlyPatterns.join(',')}: coinciden ${matchedFiles.length} archivos (~${matchedChunks} chunks estimados).`
+    );
+  }
+
+  if (cli.dryRun) {
     console.log('\n[Auto --dry-run] Sin escritura en disco ni conexion a PG/RabbitMQ/Ollama.');
     return;
   }
@@ -460,16 +513,17 @@ async function main(): Promise<void> {
 
   stage += 1;
   console.log(
-    `\n[Auto ${stage}/${totalStages}] Ingesta incremental (scope=${cli.scope}${cli.reset ? ', --reset' : ', reanudable'})...`
+    `\n[Auto ${stage}/${totalStages}] Ingesta incremental (scope=${cli.scope}${cli.onlyPatterns.length > 0 ? `, only=${cli.onlyPatterns.join(',')}` : ''}${cli.reset ? ', --reset' : ', reanudable'})...`
   );
   const ingestStats = await runIncrementalIngest(env, scanner, scan, {
     reset: cli.reset,
     skipDocs: cli.skipDocs,
     scope: cli.scope,
+    onlyPatterns: cli.onlyPatterns,
     ...(cli.maxLlmChunks !== undefined ? { maxLlmChunks: cli.maxLlmChunks } : {}),
   });
   console.log(
-    `[Auto ${stage}/${totalStages}] total=${ingestStats.totalChunks} | encolados=${ingestStats.enqueuedChunks} | omitidos=${ingestStats.skippedChunks} | fuera_scope=${ingestStats.skippedByScope} | reanudados_ok=${ingestStats.resumedUnchanged} | diferidos_limite=${ingestStats.deferredByLimit}`
+    `[Auto ${stage}/${totalStages}] total=${ingestStats.totalChunks} | encolados=${ingestStats.enqueuedChunks} | omitidos=${ingestStats.skippedChunks} | fuera_scope=${ingestStats.skippedByScope} | fuera_only=${ingestStats.skippedByOnly} | reanudados_ok=${ingestStats.resumedUnchanged} | diferidos_limite=${ingestStats.deferredByLimit}`
   );
 
   stage += 1;
@@ -556,7 +610,7 @@ async function main(): Promise<void> {
   }
 
   console.log(
-    `[Auto] Pipeline v2.1.1 finalizado en ${formatSeconds(Math.round((Date.now() - startedAt) / 1000))}.`
+    `[Auto] Pipeline v2.1.2 finalizado en ${formatSeconds(Math.round((Date.now() - startedAt) / 1000))}.`
   );
 }
 
@@ -566,7 +620,7 @@ const isDirectRun =
 
 if (isDirectRun) {
   main().catch((err) => {
-    console.error('[Auto v2.1.1] Error fatal:', err);
+    console.error('[Auto v2.1.2] Error fatal:', err);
     process.exit(1);
   });
 }
